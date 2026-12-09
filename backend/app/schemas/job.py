@@ -110,6 +110,7 @@ class JobItemResponse(BaseModel):
     # Product-Aware Palette & 360 Rotate outputs
     resolved_palette: PaletteSuggestion | None = None
     webm_url: str | None = None
+    alpha_mov_url: str | None = None
     spritesheet_url: str | None = None
     viewer_url: str | None = None
     glb_url: str | None = None

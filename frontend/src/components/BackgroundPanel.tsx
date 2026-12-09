@@ -169,7 +169,8 @@ export function BackgroundPanel({
           <div className="grid grid-cols-2 gap-1">
             {(
               [
-                { id: "transparent_effects", label: "Transparent + Effects" },
+                { id: "transparent_effects", label: "Transparent 3D Box" },
+                { id: "auto_ad", label: "Auto · Preserve Ad" },
                 { id: "key_black_bg", label: "Subject Only" },
                 { id: "original_in_box", label: "Original Video" },
                 { id: "ambient_cover", label: "Fill Walls" },
@@ -206,8 +207,23 @@ export function BackgroundPanel({
             </p>
           )}
           {(config.video_display_mode === "transparent_effects" || (!config.video_display_mode && !config.keep_video_background)) && (
+            <>
+              <p className="mt-1 text-[9px] text-emerald-300/90">
+                Removes the video backdrop so the box walls show through behind the moving product and its effects. Includes a transparent WebM.
+              </p>
+              <label className="mt-2 flex items-center gap-2 text-[10px] text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={config.video_lossless_export ?? false}
+                  onChange={(event) => patch({ video_lossless_export: event.target.checked })}
+                />
+                Include lossless RGB MOV with transparency (larger file)
+              </label>
+            </>
+          )}
+          {config.video_display_mode === "auto_ad" && (
             <p className="mt-1 text-[9px] text-emerald-300/90">
-              Removes the backdrop while retaining smoke, particles, and highlights. Includes a transparent WebM.
+              Keeps edited ads intact and removes solid black backdrops automatically.
             </p>
           )}
         </div>

@@ -600,5 +600,167 @@ def test_universal_any_background_video_removal_in_spaceframe_box(monkeypatch, c
     assert int(center_px[0]) > int(center_px[1]) + 50
 
 
+def test_transparent_video_retains_detached_and_translucent_effects(tmp_path):
+    import subprocess
+
+    from app.pipeline.video_keyer import _encode_transparent_video
+    from app.pipeline.video_matte import recover_video_effects
+
+    background = np.empty((64, 96, 3), dtype=np.uint8)
+    background[:] = (110, 80, 55)
+    background[15:55, 36:60] = (35, 20, 10)
+    mask = np.zeros(background.shape[:2], dtype=np.float32)
+    mask[15:55, 36:60] = 255
+    with_effects = background.copy()
+    with_effects[20:26, 12:18] = (220, 185, 145)
+    with_effects[33:38, 78:83] = (38, 24, 12)
+    with_effects[42:52, 12:24] = (143, 125, 103)
+    frames = [background] * 4 + [with_effects]
+    keyed = recover_video_effects(frames, [mask] * len(frames), list(range(len(frames))))
+
+    alpha = np.asarray(keyed[-1].getchannel("A"))
+    assert alpha[5, 5] == 0
+    assert alpha[30, 48] == 255
+    assert alpha[22, 14] > 75
+    assert alpha[35, 80] > 75
+    assert 12 < alpha[46, 17] < 180
+    assert np.asarray(keyed[0].getchannel("A"))[46, 17] == 0
+
+    webm = tmp_path / "cutout.webm"
+    webm.write_bytes(_encode_transparent_video(keyed, fps=24))
+    decoded = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-c:v", "libvpx-vp9", "-i", str(webm),
+        "-vf", "alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ])
+    exported_alpha = np.frombuffer(decoded, dtype=np.uint8).reshape(len(frames), *alpha.shape)[-1]
+    assert exported_alpha[5, 5] < 10
+    assert exported_alpha[30, 48] > 245
+    assert exported_alpha[22, 14] > 65
+    assert 8 < exported_alpha[46, 17] < 190
+
+
+def test_solid_particle_keeps_shadow_and_highlight_pixels_in_lossless_export(tmp_path):
+    import subprocess
+
+    import cv2
+
+    from app.pipeline.video_keyer import _encode_transparent_video
+    from app.pipeline.video_matte import recover_video_effects
+
+    background = np.full((120, 160, 3), (105, 87, 65), dtype=np.uint8)
+    subject = np.zeros(background.shape[:2], dtype=np.float32)
+    subject[30:95, 48:89] = 255
+    background[subject > 0] = (20, 28, 38)
+    bean = np.zeros_like(subject, dtype=np.uint8)
+    cv2.ellipse(bean, (122, 61), (11, 15), 24, 0, 360, 1, thickness=-1)
+    frame = background.copy()
+    frame[bean > 0] = (32, 18, 14)
+    frame[(bean > 0) & (np.indices(bean.shape)[1] >= 122)] = (230, 162, 95)
+    interior = cv2.erode(bean, np.ones((5, 5), dtype=np.uint8)) > 0
+    frames = [background] * 4 + [frame]
+    keyed = recover_video_effects(frames, [subject] * 5, list(range(5)))
+    matte = np.asarray(keyed[-1])
+    assert np.all(matte[interior, 3] == 255)
+    np.testing.assert_array_equal(matte[interior, :3], frame[interior])
+    np.testing.assert_array_equal(matte[subject > 0, :3], frame[subject > 0])
+    assert matte[12, 100, 3] == 0
+
+    mov = tmp_path / "lossless.mov"
+    mov.write_bytes(_encode_transparent_video(keyed, fps=24, lossless_rgb=True))
+    rgba = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(mov), "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+    ])
+    assert rgba == b"".join(image.tobytes() for image in keyed)
+
+
+def test_black_video_background_leaves_dark_product_pixels_opaque():
+    from app.pipeline.video_matte import recover_video_effects
+
+    pixels = np.zeros((80, 100, 3), dtype=np.uint8)
+    pixels[15:65, 33:68] = (42, 31, 23)
+    pixels[23:56, 33:45] = (1, 1, 1)
+    pixels[26:36, 12:24] = (42, 38, 35)
+    mask = np.zeros(pixels.shape[:2], dtype=np.float32)
+    mask[15:65, 33:68] = 255
+    [cutout] = recover_video_effects([pixels], [mask], [0], black_background=np.zeros(3))
+    rgba = np.asarray(cutout)
+
+    assert rgba[50, 20, 3] == 0
+    assert tuple(rgba[40, 34]) == (1, 1, 1, 255)
+    assert 12 < rgba[30, 16, 3] < 120
+
+
+def test_video_tracking_repairs_a_missing_product_base():
+    import cv2
+
+    from app.pipeline.video_matte import repair_subject_keyframes
+
+    subject = np.zeros((100, 100), dtype=np.float32)
+    subject[18:82, 35:65] = 255
+    cropped = subject.copy()
+    cropped[63:, :] = 0
+    masks = {i: subject.copy() if i != 2 else cropped for i in range(5)}
+    gray = (subject / 2).astype(np.uint8)
+    flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+
+    repair_subject_keyframes(masks, [gray] * 5, flow)
+
+    assert masks[2][75, 50] >= 240
+    assert masks[2][65, 68] == 0
+
+
+def test_auto_ad_keeps_shot_edges_and_skips_segmentation(tmp_path, monkeypatch):
+    import cv2
+
+    import app.pipeline.video_keyer as keyer
+    from app.pipeline.video_core import decode_video_frame_rgb
+    from app.pipeline.video_matte import video_shot_boundaries
+    from app.schemas.job import RenderSettings
+
+    def reject_segmentation(*args, **kwargs):
+        raise AssertionError("Finished ads must use the direct compositor")
+
+    monkeypatch.setattr(keyer, "get_rembg_session", reject_segmentation)
+    frames = []
+    clip = tmp_path / "two_shots.mp4"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 240))
+    assert writer.isOpened()
+    for color in ((190, 50, 20), (25, 180, 40)):
+        frame = np.full((240, 160, 3), color, dtype=np.uint8)
+        frame[185:, :35] = (240, 240, 240)
+        for _ in range(10):
+            writer.write(frame)
+            frames.append(frame)
+    writer.release()
+    assert video_shot_boundaries(frames) == [0, 10, 20]
+    _, plan, _, _, result, _ = keyer.export_video_with_enclosure(
+        clip.read_bytes(),
+        RenderSettings(video_quality="preview", background_config={"video_display_mode": "auto_ad"}),
+    )
+    output = tmp_path / "output.mp4"
+    output.write_bytes(result.master_bytes)
+    first = decode_video_frame_rgb(output, 0)
+    assert result.master_probe.duration_s == 2.0
+    last = decode_video_frame_rgb(output, result.spec.total_frames - 1)
+    center_y, center_x = plan.y + plan.height // 2, plan.x + plan.width // 2
+    assert first[center_y, center_x, 2] > 150
+    assert last[center_y, center_x, 1] > 150
+    # A marker near the lower-left source edge must still be visible in both shots.
+    edge_y, edge_x = plan.y + plan.height * 9 // 10, plan.x + plan.width // 10
+    assert first[edge_y, edge_x].min() > 210
+    assert last[edge_y, edge_x].min() > 210
+
+
+def test_box_shadow_tracks_the_product_instead_of_detached_effects():
+    from app.pipeline.video_keyer import _shadow_subject_bounds
+
+    alpha = np.zeros((160, 100), dtype=np.uint8)
+    alpha[35:100, 25:65] = 255
+    alpha[145:150, 10:90] = 255
+    alpha[100:135, 65:95] = 140
+
+    assert _shadow_subject_bounds(alpha) == (44.5, 40.0, 100.0)
+
+
 
 

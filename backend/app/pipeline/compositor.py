@@ -122,6 +122,7 @@ def _apply_floor_shadow(
     shadow_strength: float,
     geom_outer: tuple[int, int, int, int],
     back_bottom_y: int,
+    mask_downsample: int = 1,
 ) -> np.ndarray:
     """Render soft two-stage Gaussian elliptical floating shadow on the niche floor."""
     if shadow_strength <= 0.0:
@@ -141,18 +142,26 @@ def _apply_floor_shadow(
     pad = max(k_wide, k_core) // 2
     lx, ly = max(0, x0 - pad), max(0, y0 - pad)
     rx, ry = min(w, x1 + pad), min(h, y1 + pad)
-    center = (plan.shadow_cx - lx, plan.shadow_cy - ly)
+    center = (
+        round((plan.shadow_cx - lx) / mask_downsample), round((plan.shadow_cy - ly) / mask_downsample),
+    )
     floor = np.s_[y0 - ly : y1 - ly, x0 - lx : x1 - lx]
-    darkness = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+    mask_h = (ry - ly + mask_downsample - 1) // mask_downsample
+    mask_w = (rx - lx + mask_downsample - 1) // mask_downsample
+    darkness = np.zeros((mask_h, mask_w), dtype=np.float32)
     for width_gain, height_gain, kernel, weight in (
         (1.60, 1.25, k_wide, 0.26),
         (1.05, 0.78, k_core, 0.28),
     ):
-        mask = np.zeros((ry - ly, rx - lx), dtype=np.float32)
-        axes = (int(plan.shadow_rx * width_gain), int(plan.shadow_ry * height_gain))
+        mask = np.zeros_like(darkness)
+        axes = (int(plan.shadow_rx * width_gain / mask_downsample), int(plan.shadow_ry * height_gain / mask_downsample))
+        kernel = max(3, (kernel // mask_downsample) | 1)
         cv2.ellipse(mask, center, axes, 0, 0, 360, 1.0, -1)
-        darkness += weight * cv2.GaussianBlur(mask, (kernel, kernel), 0)[floor]
+        darkness += weight * cv2.GaussianBlur(mask, (kernel, kernel), 0)
 
+    if mask_downsample > 1:
+        darkness = cv2.resize(darkness, (rx - lx, ry - ly), interpolation=cv2.INTER_LINEAR)
+    darkness = darkness[floor]
     np.clip(darkness * shadow_strength, 0.0, 0.56, out=darkness)
     out = canvas_rgb.copy()
     out[y0:y1, x0:x1] = canvas_rgb[y0:y1, x0:x1] * (1.0 - darkness[..., None])

@@ -164,6 +164,7 @@ def serialize_job(job: Job) -> JobResponse:
                 tiles=tiles_info,
                 resolved_palette=resolved_pal,
                 webm_url=f"{base_dl}&format=webm" if cmeta.get("webm_key") else None,
+                alpha_mov_url=f"{base_dl}&format=mov" if cmeta.get("alpha_mov_key") else None,
                 spritesheet_url=f"{base_dl}&format=spritesheet" if cmeta.get("spritesheet_png_key") else None,
                 viewer_url=f"{base_dl}&format=viewer" if cmeta.get("viewer_html_key") else None,
                 glb_url=f"{base_dl}&format=glb" if cmeta.get("glb_key") else None,
@@ -655,6 +656,10 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
                 webm_key = f"jobs/{job.id}/outputs/{item.id}_{stem}_transparent.webm"
                 storage.put_bytes(webm_key, enc_vid.alpha_webm_bytes, content_type="video/webm")
                 vid_meta["webm_key"] = webm_key
+            if enc_vid.alpha_mov_bytes is not None:
+                mov_key = f"jobs/{job.id}/outputs/{item.id}_{stem}_transparent.mov"
+                storage.put_bytes(mov_key, enc_vid.alpha_mov_bytes, content_type="video/quicktime")
+                vid_meta["alpha_mov_key"] = mov_key
             if resolved_palette is not None:
                 vid_meta["resolved_palette"] = resolved_palette.model_dump()
             item.campaign_metadata_json = json.dumps(vid_meta)
@@ -1014,6 +1019,7 @@ def build_job_zip_bytes(db: Session, storage: StorageBackend, job_id: str) -> by
                     zf.writestr(f"{base_name}_mockup_preview.png", storage.get_bytes(mockup_k))
                 for extra_key, extra_suffix in [
                     ("webm_key", ".webm"),
+                    ("alpha_mov_key", "_transparent.mov"),
                     ("spritesheet_png_key", "_spritesheet.png"),
                     ("spritesheet_json_key", "_spritesheet.json"),
                     ("viewer_html_key", "_viewer.html"),

@@ -11,6 +11,9 @@ Production-ready SaaS application that transforms standard product photos (1 to 
 ## Key Capabilities
 
 - **Batch Upload & Validation**: Drag-and-drop up to 50 JPG/PNG/WEBP files (or up to 72 turntable photos / 150 MB turntable video in 360 mode) with magic-byte verification, Pillow integrity checks, filename sanitization, and IP rate limiting.
+- **Transparent 3D Box**: The default Studio mode removes the video backdrop so the box walls remain visible behind the moving product, smoke, particles, and highlights. Black backdrops use a separate soft light matte so dark details inside the tracked subject stay opaque. Download the composited MP4 or the source-aligned **Transparent WebM**. Both carry the source soundtrack when present.
+- **Lossless RGB MOV**: In Transparent 3D Box mode, enable the optional MOV export to keep the cutout’s native-resolution RGB and alpha values during encoding. Fully opaque pixels use the source RGB. The MOV is larger than the playback WebM.
+- **Auto · Preserve Ad**: Places finished ads in a SpaceFrame in one encode pass, keeping every shot, the source framing, on-screen text, and audio. Solid black backdrops route to transparent processing automatically.
 - **Cutout Cleanup**: `rembg` segmentation with alpha thresholding, largest connected-component isolation (removes floor reflections and bottom streaks), 1–2 px edge feathering, and halo defringing while leaving interior opaque pixels untouched.
 - **Product-Aware Backgrounds (`POST /analyze/color`)**:
   - LAB-space `k=5` k-means analysis (ignoring edge pixels and specular highlights) detecting `dominant_color`, `secondary_color`, luminance, saturation, and `is_neutral`.

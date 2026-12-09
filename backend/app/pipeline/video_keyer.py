@@ -28,12 +28,18 @@ from app.pipeline.effects import render_procedural_effect
 from app.pipeline.palette import apply_product_rim_light
 from app.pipeline.video import _apply_premul_caption_2x
 from app.pipeline.video_core import (
+    BT709_COLOR_FLAGS,
+    BT709_RGB_FILTER,
     EncodedVideoResult,
     resolve_encode_spec,
     stream_encode_video_and_tiles,
 )
+from app.pipeline.video_matte import (
+    recover_video_effects, repair_subject_keyframes, stabilize_subject_mask, video_shot_boundaries,
+)
+from app.pipeline.video_preserved import export_preserved_video
 from app.schemas.job import RenderSettings
-from app.schemas.palette import BackgroundConfig, PaletteSuggestion
+from app.schemas.palette import PaletteSuggestion
 from app.templates.generator import (
     _compute_geometry,
     build_spaceframe_template_with_backdrop,
@@ -111,11 +117,54 @@ def detect_dark_background(sample_frames_rgb: list[np.ndarray]) -> tuple[bool, n
     return is_dark, bg_rgb.astype(np.float32)
 
 
+def _inspect_ad_source(path: Path) -> tuple[int, float, list[np.ndarray]]:
+    """Seek a few frames for automatic routing without decoding the full upload."""
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            raise ValueError("Unable to open uploaded video clip.")
+        stream_rate = float(cap.get(cv2.CAP_PROP_FPS))
+        rate = stream_rate if np.isfinite(stream_rate) and stream_rate > 0 else 30.0
+        fps = max(15, min(60, round(rate)))
+        stream_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        count = max(0, int(stream_count)) if np.isfinite(stream_count) else 0
+        samples = []
+        for i in np.linspace(0, max(0, min(count, int(rate * 30)) - 1), min(7, max(1, count)), dtype=int):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
+            ok, frame = cap.read()
+            if ok:
+                samples.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if not samples:
+            raise ValueError("Uploaded video contains no readable frames.")
+        return fps, count / rate, samples
+    finally:
+        cap.release()
+
+
+def _shadow_subject_bounds(alpha: np.ndarray) -> tuple[float, float, float] | None:
+    """Locate the solid product for lighting without tracking detached smoke and particles."""
+    height, width = alpha.shape
+    scale = min(1.0, 240 / max(height, width))
+    sample_w, sample_h = max(1, round(width * scale)), max(1, round(height * scale))
+    sample = cv2.resize(alpha, (sample_w, sample_h), interpolation=cv2.INTER_AREA)
+    count, _, stats, centroids = cv2.connectedComponentsWithStats((sample >= 200).astype(np.uint8))
+    if count < 2:
+        return None
+    primary = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    _, top, subject_w, subject_h, _ = stats[primary]
+    return (
+        float(centroids[primary, 0]) * width / sample_w,
+        subject_w * width / sample_w,
+        (top + subject_h) * height / sample_h,
+    )
+
+
 def key_dark_background_frame(
     frame_rgb: np.ndarray,
     bg_rgb: np.ndarray,
     low_thresh: float = 14.0,
     high_thresh: float = 64.0,
+    preserve_effects: bool = False,
 ) -> Image.Image:
     """Remove exterior dark/black background and smooth glow halos while keeping interior subject details 100% solid."""
     h, w = frame_rgb.shape[:2]
@@ -135,27 +184,21 @@ def key_dark_background_frame(
 
     # 2. Remove stray distant watermarks / compression confetti while keeping hero object & nearby sparks
     raw_fg = ~ext_bg
-    num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(raw_fg.astype(np.uint8), connectivity=8)
     max_rgb = np.max(f, axis=2)
-    if num_lbl > 1:
-        areas = stats[:, cv2.CC_STAT_AREA]
-        hero_lbl = int(np.argmax(areas[1:])) + 1
-        hx, hy, hw_box, hh_box, _ = stats[hero_lbl]
-        max_hero_r = max(hw_box, hh_box) * 0.65
-        h_cx, h_cy = centroids[hero_lbl]
-        clean_fg = np.zeros_like(raw_fg)
-        min_distant_area = max(260, int(h * w * 0.002))
-        for lbl_id in range(1, num_lbl):
-            area = int(areas[lbl_id])
-            cx_i, cy_i = centroids[lbl_id]
-            near_hero = ((cx_i - h_cx) ** 2 + (cy_i - h_cy) ** 2) ** 0.5 <= max_hero_r
-            if lbl_id == hero_lbl or area >= min_distant_area or (area >= 48 and near_hero):
-                clean_fg[labels == lbl_id] = True
-            elif area >= 14 and near_hero:
-                peak_luma = float(np.max(max_rgb[labels == lbl_id]))
-                if peak_luma >= 180.0:
-                    clean_fg[labels == lbl_id] = True
-        raw_fg = clean_fg
+    if not preserve_effects:
+        num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(raw_fg.astype(np.uint8), connectivity=8)
+        if num_lbl > 1:
+            areas = stats[:, cv2.CC_STAT_AREA]
+            hero_lbl = int(np.argmax(areas[1:])) + 1
+            hero_radius = 0.65 * max(stats[hero_lbl, cv2.CC_STAT_WIDTH], stats[hero_lbl, cv2.CC_STAT_HEIGHT])
+            offsets = centroids - centroids[hero_lbl]
+            nearby = np.sum(offsets * offsets, axis=1) <= hero_radius ** 2
+            keep = (areas >= max(260, int(h * w * 0.002))) | ((areas >= 48) & nearby)
+            bright_labels = labels[max_rgb >= 180.0]
+            keep[bright_labels] |= ((areas >= 14) & nearby)[bright_labels]
+            keep[hero_lbl] = True
+            keep[0] = False
+            raw_fg = keep[labels]
 
     # 3. Preserve ALL interior subject pixels (including black tiger stripes, dark fur, dark shell,
     #    eyes) at 100% opacity and original RGB! Only pixels within ~2.5px of the exterior background
@@ -189,6 +232,8 @@ def key_dark_background_frame(
     alpha_blur = cv2.GaussianBlur(alpha, (3, 3), 0)
     alpha = np.where(core_opaque, 1.0, alpha_blur)
     alpha = np.where((dist_from_fg > 14.0) & (~raw_fg), 0.0, alpha)
+    if preserve_effects:
+        alpha = np.maximum(alpha, luma_alpha)
 
     # Only unmix translucent outer edge pixels; keep all interior pixels 100% original RGB
     border_band = (~core_opaque) & (alpha > 0.03)
@@ -212,6 +257,8 @@ def _extract_universal_video_keyed_frames(
     rembg_model: str = "isnet-general-use",
     progress_cb: Callable[[str, int], None] | None = None,
     preserve_effects: bool = False,
+    quality: str = "preview",
+    black_background: np.ndarray | None = None,
 ) -> list[Image.Image]:
     """Extract clean foreground RGBA frames from arbitrary video backgrounds using
     keyframe ONNX segmentation (CoreML/CPU) + bidirectional DIS optical-flow alpha warping.
@@ -225,7 +272,8 @@ def _extract_universal_video_keyed_frames(
 
     if preserve_effects:
         # Use optical flow between masks and leave per-frame effects to the RGB residual.
-        stride = max(1, (n_frames + 23) // 24)
+        target_keyframes = {"preview": 24, "standard": 32, "high": 44}[quality]
+        stride = max(1, (n_frames + target_keyframes - 1) // target_keyframes)
     elif n_frames <= 12:
         stride = 1
     elif n_frames <= 45:
@@ -235,9 +283,13 @@ def _extract_universal_video_keyed_frames(
     else:
         stride = max(4, (n_frames + 44) // 45)
 
-    key_indices = list(range(0, n_frames, stride))
-    if key_indices[-1] != n_frames - 1:
-        key_indices.append(n_frames - 1)
+    boundaries = video_shot_boundaries(raw_frames) if preserve_effects else [0, n_frames]
+    shots = list(zip(boundaries, boundaries[1:]))
+    shot_keys = [
+        list(range(start, end - 1, stride)) + [end - 1]
+        for start, end in shots
+    ]
+    key_indices = [i for keys in shot_keys for i in keys]
 
     key_alphas: dict[int, np.ndarray] = {}
     for k_i, idx in enumerate(key_indices):
@@ -246,13 +298,16 @@ def _extract_universal_video_keyed_frames(
         mask_img = preds[0] if isinstance(preds, list) else preds
         if mask_img.size != (w, h):
             mask_img = mask_img.resize((w, h), Image.Resampling.LANCZOS)
-        key_alphas[idx] = np.array(mask_img.convert("L"), dtype=np.float32)
+        mask = np.asarray(mask_img.convert("L"), dtype=np.float32)
+        if preserve_effects:
+            mask = stabilize_subject_mask(mask)
+        key_alphas[idx] = mask
         if progress_cb and (k_i % 3 == 0 or k_i == len(key_indices) - 1):
             pct = 15 + int(round((k_i + 1) / max(1, len(key_indices)) * 18))
             progress_cb("keying", min(34, pct))
 
     # Downscaled grayscale frames for ultra-fast DIS optical-flow warping across gaps
-    max_flow_dim = 256 if preserve_effects else 480
+    max_flow_dim = {"preview": 256, "standard": 320, "high": 420}[quality] if preserve_effects else 480
     scale_f = min(1.0, max_flow_dim / float(max(w, h)))
     fw = max(32, int(round(w * scale_f)))
     fh = max(32, int(round(h * scale_f)))
@@ -267,6 +322,12 @@ def _extract_universal_video_keyed_frames(
         ]
     else:
         grays_s = []
+
+    if preserve_effects and grays_s:
+        for keys in shot_keys:
+            local_keys = {i: key_alphas[i] for i in keys}
+            repair_subject_keyframes(local_keys, grays_s, dis)
+            key_alphas.update(local_keys)
 
     gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
 
@@ -314,7 +375,13 @@ def _extract_universal_video_keyed_frames(
             dense_alphas[t] = (1.0 - u) * fwd_chain[t] + u * bwd_chain[t]
 
     if preserve_effects:
-        return _recover_video_effects(raw_frames, dense_alphas, key_indices)
+        return [
+            frame
+            for (start, end), keys in zip(shots, shot_keys)
+            for frame in recover_video_effects(
+                raw_frames[start:end], dense_alphas[start:end], [i - start for i in keys], black_background,
+            )
+        ]
 
     keyed_frames: list[Image.Image] = []
     for i in range(n_frames):
@@ -339,86 +406,44 @@ def _extract_universal_video_keyed_frames(
     return keyed_frames
 
 
-def _recover_video_effects(
-    frames: list[np.ndarray], masks: list[np.ndarray], sample_indices: list[int],
-) -> list[Image.Image]:
-    """Estimate a clean plate and recover detached objects and translucent effects from it."""
-    h, w = frames[0].shape[:2]
-    scale = min(1.0, 320 / max(h, w))
-    size = (max(1, round(w * scale)), max(1, round(h * scale)))
-
-    # Use a low luminance percentile outside the tracked subject so transient bright smoke
-    # and glints don't get baked into the clean plate.
-    samples = np.stack([cv2.resize(frames[i], size, interpolation=cv2.INTER_AREA) for i in sample_indices])
-    available = np.stack([
-        cv2.resize(masks[i], size, interpolation=cv2.INTER_AREA) < 24 for i in sample_indices
-    ])
-    sample_luma = np.stack([cv2.cvtColor(sample, cv2.COLOR_RGB2GRAY) for sample in samples])
-    order = np.argsort(np.where(available, sample_luma, 256), axis=0)
-    counts = available.sum(axis=0)
-    yy, xx = np.indices(counts.shape)
-    plate = samples[order[np.maximum(counts - 1, 0) // 3, yy, xx], yy, xx]
-    missing = (counts == 0).astype(np.uint8)
-    if missing.all():
-        return [
-            Image.fromarray(np.dstack((frame, np.clip(mask, 0, 255).astype(np.uint8))))
-            for frame, mask in zip(frames, masks)
-        ]
-    plate = cv2.inpaint(plate, missing, 3, cv2.INPAINT_TELEA)
-    # Keep compact details (beans on the floor, light streaks) separate from the smooth backdrop.
-    plate = cv2.GaussianBlur(plate, (0, 0), 2.2)
-    plate = cv2.resize(plate, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-    confidence = np.clip(counts.astype(np.float32) / 4.0, 0, 1)
-    confidence = cv2.resize(cv2.GaussianBlur(confidence, (5, 5), 0), (w, h))
-    upper_range = np.maximum(255.0 - plate, 32.0)
-    lower_range = np.maximum(plate, 32.0)
-
-    output: list[Image.Image] = []
-    for frame, mask in zip(frames, masks):
-        subject = np.clip((mask - 18.0) / 202.0, 0.0, 1.0)
-        rgb = frame.astype(np.float32)
-        delta = rgb - plate
-        difference = np.maximum.reduce([np.abs(channel) for channel in cv2.split(delta)])
-        # Fade weak plate differences softly. Where the subject hides the whole background,
-        # use local detail only to avoid revealing color from the inpainted area.
-        reduced = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
-        local_base = cv2.resize(cv2.GaussianBlur(reduced, (0, 0), 2.2), (w, h))
-        detail = cv2.absdiff(frame, local_base)
-        detail = np.maximum.reduce(cv2.split(detail)).astype(np.float32)
-        weight = np.clip((difference - 9.0) / 28.0, 0.0, 1.0) * confidence
-        min_alpha = np.maximum(delta / upper_range, -delta / lower_range).max(axis=2)
-        effect = np.clip(1.35 * min_alpha, 0.0, 1.0) * weight
-        local_effect = np.clip((detail - 10.0) / 78.0, 0.0, 0.60) * (1.0 - confidence)
-        alpha = subject + (1.0 - subject) * np.maximum(effect, local_effect)
-
-        # Invert source-over against the plate for effect pixels, while keeping the
-        # tracked solid subject and areas without a reliable plate in their original colors.
-        unmix_alpha = np.maximum(alpha[..., None], 0.09)
-        unmixed = plate + delta / unmix_alpha
-        mix = (confidence * (1.0 - subject))[..., None]
-        rgb += (np.clip(unmixed, 0.0, 255.0) - rgb) * mix
-        rgba = np.empty((h, w, 4), dtype=np.uint8)
-        rgba[..., :3] = np.rint(rgb).astype(np.uint8)
-        rgba[..., 3] = np.rint(alpha * 255.0).astype(np.uint8)
-        output.append(Image.fromarray(rgba))
-    return output
-
-
-def _encode_transparent_webm(frames: list[Image.Image], fps: int) -> bytes:
-    """Encode the source-aligned cutout as VP9 with an alpha plane."""
+def _encode_transparent_video(
+    frames: list[Image.Image], fps: int, quality: str = "standard",
+    source_video: bytes | None = None, *, lossless_rgb: bool = False,
+) -> bytes:
+    """Encode a source-aligned alpha clip for playback or lossless RGB editing."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary is not installed or not found on PATH.")
     width, height = frames[0].size
     with tempfile.TemporaryDirectory(prefix="sf_alpha_") as tmp:
-        output = Path(tmp) / "cutout.webm"
+        output = Path(tmp) / ("cutout.mov" if lossless_rgb else "cutout.webm")
         error_log = Path(tmp) / "ffmpeg.log"
+        audio_options = ["-an"]
+        if source_video is not None:
+            source = Path(tmp) / "source"
+            source.write_bytes(source_video)
+            audio_codec, bitrate = ("aac", "192k") if lossless_rgb else ("libopus", "128k")
+            audio_options = [
+                "-i", str(source), "-map", "0:v:0", "-map", "1:a:0?",
+                "-c:a", audio_codec, "-b:a", bitrate, "-t", str(len(frames) / fps),
+            ]
+        if lossless_rgb:
+            video_options = ["-c:v", "qtrle", "-pix_fmt", "argb"]
+        else:
+            crf = {"preview": 22, "standard": 17, "high": 11}[quality]
+            speed = ["-deadline", "good", "-cpu-used", "4"] if quality == "high" else [
+                "-deadline", "realtime", "-cpu-used", "6", "-lag-in-frames", "0",
+            ]
+            video_options = [
+                "-vf", f"{BT709_RGB_FILTER},format=yuva420p", *BT709_COLOR_FLAGS,
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", str(crf),
+                *speed, "-row-mt", "1",
+            ]
         command = [
             ffmpeg, "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", f"{width}x{height}",
-            "-framerate", str(fps), "-i", "-", "-an",
-            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "24",
-            "-deadline", "realtime", "-cpu-used", "5", "-row-mt", "1", str(output),
+            "-framerate", str(fps), "-i", "-", *audio_options,
+            *video_options, str(output),
         ]
         with error_log.open("w+b") as errors, subprocess.Popen(
             command, stdin=subprocess.PIPE, stderr=errors,
@@ -430,13 +455,32 @@ def _encode_transparent_webm(frames: list[Image.Image], fps: int) -> bytes:
                 return_code = process.wait(timeout=get_settings().ffmpeg_timeout_seconds)
             except subprocess.TimeoutExpired:
                 process.kill()
-                raise RuntimeError("Transparent WebM encoding timed out.") from None
+                raise RuntimeError(f"Transparent {output.suffix[1:].upper()} encoding timed out.") from None
             except BrokenPipeError:
                 return_code = process.wait()
             if return_code:
                 errors.seek(0)
-                raise RuntimeError(f"Transparent WebM encoding failed: {errors.read().decode(errors='replace')[-500:]}")
+                raise RuntimeError(f"Transparent {output.suffix[1:].upper()} encoding failed: {errors.read().decode(errors='replace')[-500:]}")
         return output.read_bytes()
+
+
+def _restore_mp4_soundtrack(encoded: EncodedVideoResult, source_video: bytes) -> EncodedVideoResult:
+    """Attach the source soundtrack without re-encoding the validated H.264 frames."""
+    with tempfile.TemporaryDirectory(prefix="sf_soundtrack_") as tmp:
+        source = Path(tmp) / "source"
+        silent = Path(tmp) / "silent.mp4"
+        output = Path(tmp) / "master.mp4"
+        source.write_bytes(source_video)
+        silent.write_bytes(encoded.master_bytes)
+        result = subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(silent), "-i", str(source),
+            "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-t", str(encoded.spec.target_duration_s), "-movflags", "+faststart", str(output),
+        ], capture_output=True, text=True, timeout=get_settings().ffmpeg_timeout_seconds)
+        if result.returncode:
+            raise RuntimeError(f"Could not attach the source soundtrack: {result.stderr[-500:]}")
+        master = output.read_bytes()
+    return replace(encoded, master_bytes=master, master_probe=replace(encoded.master_probe, file_bytes=len(master)))
 
 
 def export_video_with_enclosure(
@@ -450,15 +494,30 @@ def export_video_with_enclosure(
     """Composite an uploaded video inside the 3D SpaceFrame enclosure and return enclosure + result."""
     if progress_cb:
         progress_cb("decode", 10)
+    bg_cfg = settings.background_config
+    video_mode = bg_cfg.video_display_mode
+    if video_mode == "auto_ad":
+        with tempfile.TemporaryDirectory(prefix="sf_ad_") as tmp:
+            source = Path(tmp) / "uploaded-video"
+            source.write_bytes(video_bytes)
+            fps, duration_s, samples = _inspect_ad_source(source)
+            is_dark, black = detect_dark_background(samples)
+            should_preserve = not is_dark or black.max() > 24.0
+            if duration_s > 0 and should_preserve:
+                return export_preserved_video(
+                    source, samples[len(samples) // 3], fps, duration_s,
+                    settings, caption, custom_bg_image, progress_cb,
+                )
+        video_mode = "original_in_box" if should_preserve else "transparent_effects"
+
     raw_frames, src_fps = extract_video_frames_with_fps(
-        video_bytes, max_edge=1280 if settings.video_quality == "preview" else None,
+        video_bytes,
+        max_edge=1280 if settings.video_quality == "preview" and not bg_cfg.video_lossless_export else None,
     )
     n_frames = len(raw_frames)
 
     sample_step = max(1, n_frames // 8)
     is_dark_bg, bg_rgb = detect_dark_background(raw_frames[::sample_step][:8])
-    bg_cfg = getattr(settings, "background_config", None) or BackgroundConfig()
-    video_mode = getattr(bg_cfg, "video_display_mode", "key_black_bg")
     logger.info(
         "SpaceFrame video-in-box: %d frames @ %dfps (mode=%s, dark_bg=%s)",
         n_frames,
@@ -717,19 +776,24 @@ def export_video_with_enclosure(
             progress_cb("keying", 18)
         use_fast_dark_key = False
         if is_dark_bg and not preserve_effects:
-            probe_dark = np.array(key_dark_background_frame(raw_frames[0], bg_rgb), dtype=np.uint8)
+            probe_dark = np.asarray(key_dark_background_frame(raw_frames[0], bg_rgb))
             probe_fg_frac = float((probe_dark[..., 3] > 64).mean())
             if 0.02 <= probe_fg_frac <= 0.72:
                 use_fast_dark_key = True
 
         if use_fast_dark_key:
-            keyed_frames = [key_dark_background_frame(fr, bg_rgb) for fr in raw_frames]
+            keyed_frames = [
+                key_dark_background_frame(fr, bg_rgb, preserve_effects=preserve_effects)
+                for fr in raw_frames
+            ]
         else:
             keyed_frames = _extract_universal_video_keyed_frames(
                 raw_frames,
                 rembg_model=rembg_model,
                 progress_cb=progress_cb,
                 preserve_effects=preserve_effects,
+                quality=settings.video_quality,
+                black_background=bg_rgb if is_dark_bg and bg_rgb.max() <= 24.0 else None,
             )
         raw_frames.clear()
 
@@ -1291,12 +1355,13 @@ def export_video_with_enclosure(
         alpha = fg_arr[..., 3]
         rgb = fg_arr[..., :3]
 
-        # Track per-frame horizontal centroid & bottom elevation for true dynamic 3D floor shadow + reflection
-        ys_fg, xs_fg = np.where(alpha > 76)
-        if len(xs_fg) > 0:
-            sub_cx = int(round(px + float(xs_fg.mean())))
-            sub_span_w = max(18, int(round((int(xs_fg.max()) - int(xs_fg.min())) * 0.52)))
-            sub_bot_y = py + int(ys_fg.max())
+        # Base the moving floor shadow on the opaque subject instead of its effects.
+        subject_bounds = _shadow_subject_bounds(alpha)
+        if subject_bounds is not None:
+            center_x, subject_w, bottom_y = subject_bounds
+            sub_cx = px + round(center_x)
+            sub_span_w = max(18, round(subject_w * 0.52))
+            sub_bot_y = py + round(bottom_y)
         else:
             sub_cx = scaled_plan.shadow_cx
             sub_span_w = scaled_plan.shadow_rx
@@ -1322,6 +1387,7 @@ def export_video_with_enclosure(
             shadow_strength=eff_sh_strength * (1.0 - 0.35 * elev_frac),
             geom_outer=scaled_outer,
             back_bottom_y=back_bot,
+            mask_downsample=4,
         )
 
         # Soft mirror reflection on the 3D chamber floor beneath the animated 3D subject
@@ -1338,7 +1404,7 @@ def export_video_with_enclosure(
         # Subtle contrast-aware 3D chamber glow bounce from moving cutout onto dark/showcase back wall
         ox0, oy0, ox1, oy1 = scaled_outer
         back_mean_luma = base_back_luma
-        if back_mean_luma < 0.45 and len(xs_fg) > 0:
+        if back_mean_luma < 0.45 and subject_bounds is not None:
             fg_colors = rgb[alpha > 89]
             subj_rgb = fg_colors.mean(axis=0) if len(fg_colors) > 0 else np.array([220.0, 200.0, 175.0], dtype=np.float32)
             ap_small_y, ap_small_x = max(16, (oy1 - oy0) // 6), max(16, (ox1 - ox0) // 6)
@@ -1371,9 +1437,9 @@ def export_video_with_enclosure(
         if cy1 > cy0 and cx1 > cx0:
             py0, px0 = cy0 - py, cx0 - px
             py1, px1 = py0 + (cy1 - cy0), px0 + (cx1 - cx0)
-            ap = alpha[py0:py1, px0:px1, None].astype(np.float32) / 255.0
+            ap = alpha[py0:py1, px0:px1].astype(np.float32) / 255.0
             roi = frame_arr[cy0:cy1, cx0:cx1]
-            roi[:] = np.rint(roi * (1.0 - ap) + rgb[py0:py1, px0:px1] * ap)
+            roi[:] = cv2.blendLinear(roi, rgb[py0:py1, px0:px1], 1.0 - ap, ap)
         return frame_arr
 
     base_back_luma = float(base_arr[by0:back_bot, bx0:bx1].mean()) / 255.0 if back_bot > by0 and bx1 > bx0 else 0.5
@@ -1388,17 +1454,27 @@ def export_video_with_enclosure(
 
     def _encode_progress(stage: str, pct: int) -> None:
         if progress_cb:
+            if preserve_effects and stage == "complete":
+                stage = "mp4_ready"
             progress_cb(stage, 35 + int(pct * (0.55 if preserve_effects else 0.65)))
 
     encoded = stream_encode_video_and_tiles(
         spec=spec,
         frame_generator=_frames,
         progress_cb=_encode_progress,
+        rgb_to_bt709=preserve_effects,
     )
     if preserve_effects:
         if progress_cb:
-            progress_cb("transparent_webm", 90)
-        encoded = replace(encoded, alpha_webm_bytes=_encode_transparent_webm(keyed_frames, src_fps))
+            progress_cb("transparent_export", 90)
+        encoded = replace(
+            _restore_mp4_soundtrack(encoded, video_bytes),
+            alpha_webm_bytes=_encode_transparent_video(keyed_frames, src_fps, settings.video_quality, video_bytes),
+            alpha_mov_bytes=(
+                _encode_transparent_video(keyed_frames, src_fps, source_video=video_bytes, lossless_rgb=True)
+                if bg_cfg.video_lossless_export else None
+            ),
+        )
         if progress_cb:
             progress_cb("complete", 100)
     return rep_final_img, scaled_plan, rep_resized_cutout, resolved_palette, encoded, None

@@ -206,6 +206,12 @@ def export_floating_mp4_detailed(
 
     floor_y0 = max(0, by1 - 4)
     floor_y1 = min(vh, oy1)
+    shadow_pad = max(15, int(round(shadow_rx * 1.1 * 0.65)) | 1) // 2 + 1
+    shadow_x0, shadow_y0 = max(0, ox0 - shadow_pad), max(0, floor_y0 - shadow_pad)
+    shadow_x1, shadow_y1 = min(vw, ox1 + shadow_pad), min(vh, floor_y1 + shadow_pad)
+    shadow_shape = (shadow_y1 - shadow_y0, shadow_x1 - shadow_x0)
+    shadow_center = (shadow_cx - shadow_x0, shadow_cy - shadow_y0)
+    floor_in_shadow = np.s_[floor_y0 - shadow_y0 : floor_y1 - shadow_y0, ox0 - shadow_x0 : ox1 - shadow_x0]
     bob_amplitude = max(4.0, (by1 - by0) * 0.018)
     base_cx = px + sw * 0.5
     base_cy = py + sh * 0.5
@@ -235,6 +241,7 @@ def export_floating_mp4_detailed(
         base_with_refl = base_f32
 
     def _frames() -> Iterator[np.ndarray]:
+        sh_mask = np.zeros(shadow_shape, dtype=np.float32)
         for frame_idx in range(total_frames):
             # Seamless loop: frame 0 phase=0 -> frame N-1 approaches 2*pi cleanly
             phase = 2.0 * math.pi * (frame_idx / float(total_frames))
@@ -244,22 +251,18 @@ def export_floating_mp4_detailed(
 
             frame_f32 = base_with_refl.copy()
 
-            if settings.shadow_strength > 0.0:
+            if settings.shadow_strength > 0.0 and floor_y1 > floor_y0:
                 lift_factor = (math.sin(phase) + 1.0) * 0.5
                 cur_rx = max(6, int(round(shadow_rx * (0.95 + 0.14 * lift_factor))))
                 cur_ry = max(3, int(round(shadow_ry * (0.95 + 0.14 * lift_factor))))
                 cur_alpha = settings.shadow_strength * (0.46 - 0.10 * lift_factor)
 
-                sh_mask = np.zeros((vh, vw), dtype=np.float32)
-                cv2.ellipse(sh_mask, (shadow_cx, shadow_cy), (cur_rx, cur_ry), 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
+                sh_mask.fill(0)
+                cv2.ellipse(sh_mask, shadow_center, (cur_rx, cur_ry), 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
                 k = max(15, int(round(cur_rx * 0.65)) | 1)
-                sh_mask = cv2.GaussianBlur(sh_mask, (k, k), 0)
-                sh_mask[:floor_y0, :] = 0.0
-                sh_mask[floor_y1:, :] = 0.0
-                sh_mask[:, :ox0] = 0.0
-                sh_mask[:, ox1:] = 0.0
-                darkness = np.clip(sh_mask * cur_alpha, 0.0, 0.70)[..., None]
-                frame_f32 *= (1.0 - darkness)
+                shadow = cv2.GaussianBlur(sh_mask, (k, k), 0)[floor_in_shadow]
+                darkness = np.clip(shadow * cur_alpha, 0.0, 0.70)[..., None]
+                frame_f32[floor_y0:floor_y1, ox0:ox1] *= (1.0 - darkness)
 
             # Sub-pixel float positioning + 2x premultiplied single-pass affine composite
             composite_subpixel_premul_sprite(
@@ -271,8 +274,8 @@ def export_floating_mp4_detailed(
                 angle_deg=angle,
             )
 
-            # Light fixed-seed TPDF dither only on animated composite transition -> crisp 8-bit frame
-            yield np.clip(np.round(frame_f32), 0, 255).astype(np.uint8)
+            # The premultiplied composite produces nonnegative RGB values.
+            yield cv2.convertScaleAbs(frame_f32)
 
     # Use conservative SSIM threshold adjusted only for explicit preview preset
     ssim_thresh = 0.92 if spec.quality == "preview" else (0.97 if max(vw, vh) >= 1080 else 0.95)

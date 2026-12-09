@@ -25,6 +25,8 @@ from app.schemas.campaign import VideoWallConfig
 logger = logging.getLogger(__name__)
 
 VideoQualityPreset = Literal["preview", "standard", "high"]
+BT709_RGB_FILTER = "scale=out_color_matrix=bt709:out_range=tv"
+BT709_COLOR_FLAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ class EncodedVideoResult:
     ssim_vs_master: float | None = None
     loop_diff_mae: float | None = None
     alpha_webm_bytes: bytes | None = None
+    alpha_mov_bytes: bytes | None = None
 
 
 def make_even_dim(value: int, minimum: int = 16) -> int:
@@ -480,7 +483,7 @@ def compute_full_frame_ssim(ref_rgb: np.ndarray, dec_rgb: np.ndarray) -> float:
     return float(np.clip(np.mean(num / np.maximum(den, 1e-12)), 0.0, 1.0))
 
 
-def _tile_encode_params(spec: VideoEncodeSpec) -> list[str]:
+def video_encode_params(spec: VideoEncodeSpec) -> list[str]:
     """Return H.264 encoder flags shared identically across master and every tile output."""
     params = [
         "-c:v",
@@ -511,6 +514,7 @@ def stream_encode_video_and_tiles(
     app_settings: Settings | None = None,
     progress_cb: Callable[[str, int], None] | None = None,
     verify_ssim_threshold: float | None = None,
+    rgb_to_bt709: bool = False,
 ) -> EncodedVideoResult:
     """Stream lossless RGB frames via pipe to ffmpeg, enforce ffprobe validation, and check SSIM.
 
@@ -564,14 +568,19 @@ def stream_encode_video_and_tiles(
                 cmd.extend(["-threads", str(cfg.ffmpeg_threads)])
 
             tile_paths: dict[str, tuple[Path, int, int]] = {}
-            enc_flags = _tile_encode_params(cur_spec)
+            enc_flags = video_encode_params(cur_spec)
+            if rgb_to_bt709:
+                enc_flags.extend(BT709_COLOR_FLAGS)
             if not scaled_tiles:
+                if rgb_to_bt709:
+                    cmd.extend(["-vf", BT709_RGB_FILTER])
                 cmd.extend(enc_flags)
                 cmd.append(str(master_path))
             else:
                 split_n = 1 + len(scaled_tiles)
                 split_lbls = ["[vm]"] + [f"[vt{i}]" for i in range(len(scaled_tiles))]
-                filters = [f"[0:v]split={split_n}{''.join(split_lbls)}"]
+                split_input = f"[0:v]{BT709_RGB_FILTER},format=yuv420p," if rgb_to_bt709 else "[0:v]"
+                filters = [f"{split_input}split={split_n}{''.join(split_lbls)}"]
                 out_lbls: list[tuple[str, str, int, int]] = []
                 for i, (lbl, tw, th, tx, ty) in enumerate(scaled_tiles):
                     ol = f"[ot{i}]"

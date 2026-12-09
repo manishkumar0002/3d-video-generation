@@ -13,7 +13,7 @@ export type PaletteStrategy =
 
 export type BackgroundMode = "auto" | "strategy" | "manual";
 export type BatchPaletteMode = "brand" | "product";
-export type VideoDisplayMode = "original_in_box" | "key_black_bg" | "transparent_effects" | "ambient_cover";
+export type VideoDisplayMode = "auto_ad" | "original_in_box" | "key_black_bg" | "transparent_effects" | "ambient_cover";
 export type DisplayMount = "recessed" | "floating" | "full_interior";
 export type VideoTreatment =
   | "original"
@@ -73,6 +73,7 @@ export interface BackgroundConfig {
   inner_box?: boolean;
   keep_video_background?: boolean;
   video_display_mode?: VideoDisplayMode;
+  video_lossless_export?: boolean;
   display_mount?: DisplayMount;
   video_treatment?: VideoTreatment;
   video_depth?: number;
@@ -274,6 +275,7 @@ export interface JobItem {
   tiles?: TileOutputInfo[];
   resolved_palette?: PaletteSuggestion | null;
   webm_url?: string | null;
+  alpha_mov_url?: string | null;
   spritesheet_url?: string | null;
   viewer_url?: string | null;
   glb_url?: string | null;

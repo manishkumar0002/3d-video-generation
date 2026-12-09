@@ -74,6 +74,7 @@ function ItemCard({
   const jpgUrl = apiAssetUrl(item.output_jpg_url);
   const mp4Url = apiAssetUrl(item.output_mp4_url);
   const webmUrl = apiAssetUrl(item.webm_url);
+  const alphaMovUrl = apiAssetUrl(item.alpha_mov_url);
   const spritesheetUrl = apiAssetUrl(item.spritesheet_url);
   const viewerDlUrl = apiAssetUrl(item.viewer_url);
   const glbUrl = apiAssetUrl(item.glb_url);
@@ -462,6 +463,15 @@ function ItemCard({
                   className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-200 hover:border-amber-400"
                 >
                   {isSourceVideo && !item.viewer_url ? "Transparent WebM" : "WebM"}
+                </a>
+              )}
+              {alphaMovUrl && (
+                <a
+                  href={alphaMovUrl}
+                  download
+                  className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] text-slate-200 hover:border-amber-400"
+                >
+                  Lossless RGB MOV
                 </a>
               )}
               {spritesheetUrl && (

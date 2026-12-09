@@ -19,7 +19,7 @@ PaletteStrategy = Literal[
 
 BackgroundMode = Literal["auto", "strategy", "manual"]
 BatchPaletteMode = Literal["brand", "product"]
-VideoDisplayMode = Literal["original_in_box", "key_black_bg", "transparent_effects", "ambient_cover"]
+VideoDisplayMode = Literal["auto_ad", "original_in_box", "key_black_bg", "transparent_effects", "ambient_cover"]
 DisplayMount = Literal["recessed", "floating", "full_interior"]
 VideoTreatment = Literal["original", "dark_display", "charcoal_env", "neutral_env", "solid_env"]
 
@@ -78,6 +78,7 @@ class BackgroundConfig(BaseModel):
     inner_box: bool = False
     keep_video_background: bool = False
     video_display_mode: VideoDisplayMode = "key_black_bg"
+    video_lossless_export: bool = False
     display_mount: DisplayMount = "recessed"
     video_treatment: VideoTreatment = "original"
     video_depth: float = Field(default=0.45, ge=0.0, le=1.0)
