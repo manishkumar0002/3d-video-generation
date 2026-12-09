@@ -1,0 +1,18 @@
+{
+  "id": "pink-cosmetics",
+  "name": "Pink-Cosmetics",
+  "category": "Beauty & Skincare",
+  "gradient_colors": ["#240717", "#6B123F", "#9D174D"],
+  "accent_color": "#F472B6",
+  "text_color": "#FDF2F8",
+  "subtext_color": "#FBCFE8",
+  "cta_bg_color": "#F472B6",
+  "cta_text_color": "#2D071B",
+  "font_family": "noto_sans",
+  "font_weight": "bold",
+  "effect_type": "water_splash",
+  "glow_intensity": 0.74,
+  "default_layout": "product_left_text_right",
+  "is_system": true
+}
+

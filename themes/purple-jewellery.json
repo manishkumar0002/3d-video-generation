@@ -1,0 +1,18 @@
+{
+  "id": "purple-jewellery",
+  "name": "Purple-Jewellery",
+  "category": "Fine Jewellery",
+  "gradient_colors": ["#0E051E", "#2D1259", "#4C1D95"],
+  "accent_color": "#D8B4FE",
+  "text_color": "#FAF5FF",
+  "subtext_color": "#E9D5FF",
+  "cta_bg_color": "#E9D5FF",
+  "cta_text_color": "#1A0933",
+  "font_family": "noto_serif",
+  "font_weight": "bold",
+  "effect_type": "bokeh",
+  "glow_intensity": 0.70,
+  "default_layout": "center_hero",
+  "is_system": true
+}
+

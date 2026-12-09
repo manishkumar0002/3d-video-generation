@@ -1,0 +1,18 @@
+{
+  "id": "blue-luxury-watch",
+  "name": "Blue-Luxury Watch",
+  "category": "Luxury Watch",
+  "gradient_colors": ["#040B1A", "#0D244D", "#153D7A"],
+  "accent_color": "#58B4FF",
+  "text_color": "#F8FAFC",
+  "subtext_color": "#CBD5E1",
+  "cta_bg_color": "#58B4FF",
+  "cta_text_color": "#041024",
+  "font_family": "noto_serif",
+  "font_weight": "bold",
+  "effect_type": "light_rays",
+  "glow_intensity": 0.72,
+  "default_layout": "text_left_product_right",
+  "is_system": true
+}
+

@@ -1,0 +1,18 @@
+{
+  "id": "orange-audio",
+  "name": "Orange-Audio",
+  "category": "Audio & Electronics",
+  "gradient_colors": ["#180A02", "#5C2205", "#9A3412"],
+  "accent_color": "#FF7A1A",
+  "text_color": "#FFFFFF",
+  "subtext_color": "#FED7AA",
+  "cta_bg_color": "#FF7A1A",
+  "cta_text_color": "#190801",
+  "font_family": "noto_sans",
+  "font_weight": "black",
+  "effect_type": "particles",
+  "glow_intensity": 0.75,
+  "default_layout": "product_left_text_right",
+  "is_system": true
+}
+

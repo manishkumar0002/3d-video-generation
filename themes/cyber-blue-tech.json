@@ -1,0 +1,18 @@
+{
+  "id": "cyber-blue-tech",
+  "name": "Cyber Blue-Tech",
+  "category": "Consumer Tech",
+  "gradient_colors": ["#030712", "#082F49", "#0C4A6E"],
+  "accent_color": "#22D3EE",
+  "text_color": "#ECFEFF",
+  "subtext_color": "#A5F3FC",
+  "cta_bg_color": "#22D3EE",
+  "cta_text_color": "#042F2E",
+  "font_family": "noto_mono",
+  "font_weight": "bold",
+  "effect_type": "grid_glow",
+  "glow_intensity": 0.85,
+  "default_layout": "text_left_product_right",
+  "is_system": true
+}
+

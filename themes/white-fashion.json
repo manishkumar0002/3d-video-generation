@@ -1,0 +1,18 @@
+{
+  "id": "white-fashion",
+  "name": "White-Fashion",
+  "category": "Apparel & Accessories",
+  "gradient_colors": ["#F8FAFC", "#E2E8F0", "#CBD5E1"],
+  "accent_color": "#1E293B",
+  "text_color": "#0F172A",
+  "subtext_color": "#475569",
+  "cta_bg_color": "#0F172A",
+  "cta_text_color": "#F8FAFC",
+  "font_family": "noto_serif",
+  "font_weight": "bold",
+  "effect_type": "silk_smoke",
+  "glow_intensity": 0.35,
+  "default_layout": "text_left_product_right",
+  "is_system": true
+}
+

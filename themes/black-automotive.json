@@ -1,0 +1,18 @@
+{
+  "id": "black-automotive",
+  "name": "Black-Automotive",
+  "category": "Automotive",
+  "gradient_colors": ["#07080B", "#14171F", "#202531"],
+  "accent_color": "#EF4444",
+  "text_color": "#F8FAFC",
+  "subtext_color": "#94A3B8",
+  "cta_bg_color": "#EF4444",
+  "cta_text_color": "#FFFFFF",
+  "font_family": "noto_sans",
+  "font_weight": "black",
+  "effect_type": "light_rays",
+  "glow_intensity": 0.65,
+  "default_layout": "text_left_product_right",
+  "is_system": true
+}
+

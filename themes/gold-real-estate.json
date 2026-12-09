@@ -1,0 +1,18 @@
+{
+  "id": "gold-real-estate",
+  "name": "Gold-Real Estate",
+  "category": "Luxury Living",
+  "gradient_colors": ["#141008", "#2B210E", "#4A3716"],
+  "accent_color": "#F5C451",
+  "text_color": "#FFFBEB",
+  "subtext_color": "#FDE68A",
+  "cta_bg_color": "#F5C451",
+  "cta_text_color": "#1C1404",
+  "font_family": "noto_serif",
+  "font_weight": "bold",
+  "effect_type": "bokeh",
+  "glow_intensity": 0.72,
+  "default_layout": "bottom_text",
+  "is_system": true
+}
+

@@ -1,0 +1,18 @@
+{
+  "id": "red-perfume",
+  "name": "Red-Perfume",
+  "category": "Fragrance",
+  "gradient_colors": ["#1A0308", "#5A0B1B", "#8F112A"],
+  "accent_color": "#FF4D6D",
+  "text_color": "#FFF5F7",
+  "subtext_color": "#FBCFE8",
+  "cta_bg_color": "#FF4D6D",
+  "cta_text_color": "#1E040A",
+  "font_family": "noto_serif",
+  "font_weight": "bold",
+  "effect_type": "silk_smoke",
+  "glow_intensity": 0.78,
+  "default_layout": "text_left_product_right",
+  "is_system": true
+}
+

@@ -1,0 +1,18 @@
+{
+  "id": "green-nature",
+  "name": "Green-Nature",
+  "category": "Organic & Wellness",
+  "gradient_colors": ["#051B11", "#0F4529", "#166534"],
+  "accent_color": "#4ADE80",
+  "text_color": "#F0FDF4",
+  "subtext_color": "#BBF7D0",
+  "cta_bg_color": "#4ADE80",
+  "cta_text_color": "#052E16",
+  "font_family": "noto_sans",
+  "font_weight": "bold",
+  "effect_type": "water_splash",
+  "glow_intensity": 0.68,
+  "default_layout": "product_left_text_right",
+  "is_system": true
+}
+
