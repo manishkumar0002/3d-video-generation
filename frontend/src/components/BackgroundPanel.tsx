@@ -16,6 +16,7 @@ import {
 interface BackgroundPanelProps {
   config: BackgroundConfig;
   firstImageFile: QueuedLocalFile | null;
+  videoOptionsPerUpload?: boolean;
   customBgPreviewUrl?: string | null;
   onSelectCustomBgFile?: (file: File | null) => void;
   showBatchConsistency?: boolean;
@@ -58,11 +59,13 @@ const CATEGORIES = [
 export function BackgroundPanel({
   config,
   firstImageFile,
+  videoOptionsPerUpload = false,
   customBgPreviewUrl,
   onSelectCustomBgFile,
   showBatchConsistency = true,
   onChange,
 }: BackgroundPanelProps) {
+  const videoMode = config.video_display_mode ?? (config.keep_video_background ? "ambient_cover" : "screen_playback");
   const [analyzing, setAnalyzing] = useState(false);
   const [bgExtracting, setBgExtracting] = useState(false);
   const [analysisData, setAnalysisData] = useState<ColorAnalyzeResponse | null>(null);
@@ -162,13 +165,15 @@ export function BackgroundPanel({
 
       {/* Physical Display Integration & Treatment Controls (works across Auto / Strategy / Custom) */}
       <div className="space-y-2.5 rounded-md border border-slate-800/90 bg-slate-900/50 p-2.5">
-        <div>
+        <div hidden={videoOptionsPerUpload}>
           <span className="mb-1 block text-[10px] font-medium text-slate-300">
             Video Source Handling
           </span>
           <div className="grid grid-cols-2 gap-1">
             {(
               [
+                { id: "screen_playback", label: "Screen Playback" },
+                { id: "replace_black", label: "Replace Black" },
                 { id: "transparent_effects", label: "Transparent 3D Box" },
                 { id: "auto_ad", label: "Auto · Preserve Ad" },
                 { id: "key_black_bg", label: "Subject Only" },
@@ -176,10 +181,7 @@ export function BackgroundPanel({
                 { id: "ambient_cover", label: "Fill Walls" },
               ] as const
             ).map((opt) => {
-              const activeMode =
-                config.video_display_mode ||
-                (config.keep_video_background ? "ambient_cover" : "transparent_effects");
-              const isActive = activeMode === opt.id;
+              const isActive = videoMode === opt.id;
               return (
                 <button
                   key={opt.id}
@@ -188,6 +190,7 @@ export function BackgroundPanel({
                     patch({
                       video_display_mode: opt.id,
                       keep_video_background: opt.id === "ambient_cover",
+                      ...(opt.id === "replace_black" ? { uniform_box: false } : {}),
                     })
                   }
                   className={`rounded border px-1.5 py-1 text-[10px] font-medium transition ${
@@ -201,12 +204,33 @@ export function BackgroundPanel({
               );
             })}
           </div>
-          {config.video_display_mode === "key_black_bg" && (
+          {videoMode === "screen_playback" && (
+            <p className="mt-1 text-[9px] text-emerald-300/90">
+              Plays the full video inside the screen, including its original background and soundtrack.
+            </p>
+          )}
+          {videoMode === "replace_black" && (
+            <div className="mt-2 space-y-2">
+              <p className="text-[10px] text-slate-300">
+                Use a video with a plain black backdrop. Your color lights the box behind the moving subject.
+              </p>
+              <label className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+                Box background color
+                <input
+                  type="color"
+                  value={config.black_background_color || "#203849"}
+                  onChange={(e) => patch({ black_background_color: e.target.value.toUpperCase() })}
+                  className="h-6 w-8 cursor-pointer rounded bg-transparent"
+                />
+              </label>
+            </div>
+          )}
+          {videoMode === "key_black_bg" && (
             <p className="mt-1 text-[9px] text-emerald-300/90">
               Removes the background and isolates the main subject.
             </p>
           )}
-          {(config.video_display_mode === "transparent_effects" || (!config.video_display_mode && !config.keep_video_background)) && (
+          {videoMode === "transparent_effects" && (
             <>
               <p className="mt-1 text-[9px] text-emerald-300/90">
                 Removes the video backdrop so the box walls show through behind the moving product and its effects. Includes a transparent WebM.
@@ -221,7 +245,7 @@ export function BackgroundPanel({
               </label>
             </>
           )}
-          {config.video_display_mode === "auto_ad" && (
+          {videoMode === "auto_ad" && (
             <p className="mt-1 text-[9px] text-emerald-300/90">
               Keeps edited ads intact and removes solid black backdrops automatically.
             </p>
@@ -290,7 +314,7 @@ export function BackgroundPanel({
           </label>
         </div>
 
-        <div>
+        <div hidden={!videoOptionsPerUpload && videoMode === "replace_black"}>
           <span className="mb-1 block text-[10px] font-medium text-slate-300">
             Chamber Environment (Surround)
           </span>

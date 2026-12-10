@@ -13,7 +13,12 @@ export type PaletteStrategy =
 
 export type BackgroundMode = "auto" | "strategy" | "manual";
 export type BatchPaletteMode = "brand" | "product";
-export type VideoDisplayMode = "auto_ad" | "original_in_box" | "key_black_bg" | "transparent_effects" | "ambient_cover";
+export type VideoDisplayMode = "screen_playback" | "replace_black" | "auto_ad" | "original_in_box" | "key_black_bg" | "transparent_effects" | "ambient_cover";
+export type VideoSourceType = "auto" | "normal" | "black_background";
+export interface VideoItemOptions {
+  source_type: VideoSourceType;
+  background_color?: string | null;
+}
 export type DisplayMount = "recessed" | "floating" | "full_interior";
 export type VideoTreatment =
   | "original"
@@ -73,6 +78,7 @@ export interface BackgroundConfig {
   inner_box?: boolean;
   keep_video_background?: boolean;
   video_display_mode?: VideoDisplayMode;
+  black_background_color?: string | null;
   video_lossless_export?: boolean;
   display_mount?: DisplayMount;
   video_treatment?: VideoTreatment;
@@ -259,6 +265,7 @@ export interface JobItem {
   attempts: number;
   error_message: string | null;
   input_url: string;
+  resolved_video_options?: VideoItemOptions | null;
   cutout_url: string | null;
   output_png_url: string | null;
   output_jpg_url: string | null;
@@ -315,6 +322,7 @@ export interface QueuedLocalFile {
   file: File;
   previewUrl: string;
   isVideo?: boolean;
+  videoOptions?: VideoItemOptions;
   caption: string;
   headline?: string;
   subtext?: string;

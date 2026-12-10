@@ -21,6 +21,7 @@ interface SettingsPanelProps {
   settings: RenderSettings;
   themes: ThemeDefinition[];
   firstFile: QueuedLocalFile | null;
+  videoOptionsPerUpload?: boolean;
   customBgPreviewUrl?: string | null;
   onSelectCustomBgFile?: (file: File | null) => void;
   onChange: (next: RenderSettings) => void;
@@ -41,7 +42,7 @@ const DEFAULT_BACKGROUND: BackgroundConfig = {
   uniform_box: false,
   inner_box: false,
   keep_video_background: false,
-  video_display_mode: "transparent_effects",
+  video_display_mode: "screen_playback",
   display_mount: "recessed",
   video_treatment: "original",
   video_depth: 0.55,
@@ -117,6 +118,7 @@ export function SettingsPanel({
   settings,
   themes,
   firstFile,
+  videoOptionsPerUpload,
   customBgPreviewUrl,
   onSelectCustomBgFile,
   onChange,
@@ -360,6 +362,7 @@ export function SettingsPanel({
           <BackgroundPanel
             config={activeBg}
             firstImageFile={firstFile}
+            videoOptionsPerUpload={videoOptionsPerUpload}
             customBgPreviewUrl={customBgPreviewUrl}
             onSelectCustomBgFile={onSelectCustomBgFile}
             onChange={(nextBg) => patch({ background_config: nextBg })}

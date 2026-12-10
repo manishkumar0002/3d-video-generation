@@ -5,6 +5,7 @@ import {
   PaletteStrategy,
   Preset,
   QueuedLocalFile,
+  VideoItemOptions,
   RenderSettings,
   ThemeDefinition,
   ThemeSuggestResponse,
@@ -128,6 +129,7 @@ export async function createJob(
 ): Promise<Job> {
   const formData = new FormData();
   const captionsMap: Record<string, string> = {};
+  const videoOptions: Record<string, VideoItemOptions> = {};
   const campaignOverrides: Record<
     string,
     { headline?: string; subtext?: string; cta_tag?: string }
@@ -135,6 +137,11 @@ export async function createJob(
 
   files.forEach((entry, index) => {
     formData.append("files", entry.file);
+    if ((settings.mode === "hybrid" || settings.mode === "ai_premium") && entry.isVideo) {
+      videoOptions[String(index)] = entry.videoOptions?.source_type === "black_background"
+        ? entry.videoOptions
+        : { source_type: entry.videoOptions?.source_type ?? "auto" };
+    }
     if (entry.caption.trim()) {
       captionsMap[String(index)] = entry.caption.trim();
     }
@@ -156,6 +163,9 @@ export async function createJob(
   formData.append("settings", JSON.stringify(settings));
   if (Object.keys(captionsMap).length > 0) {
     formData.append("captions", JSON.stringify(captionsMap));
+  }
+  if (Object.keys(videoOptions).length > 0) {
+    formData.append("video_options", JSON.stringify(videoOptions));
   }
   if (Object.keys(campaignOverrides).length > 0) {
     formData.append("campaign_overrides", JSON.stringify(campaignOverrides));

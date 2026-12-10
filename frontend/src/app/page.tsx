@@ -22,6 +22,7 @@ import {
   QueuedLocalFile,
   RenderSettings,
   ThemeDefinition,
+  VideoItemOptions,
 } from "@/types/studio";
 
 const DEFAULT_SETTINGS: RenderSettings = {
@@ -54,7 +55,7 @@ const DEFAULT_SETTINGS: RenderSettings = {
     uniform_box: false,
     inner_box: false,
     keep_video_background: false,
-    video_display_mode: "transparent_effects",
+    video_display_mode: "screen_playback",
     display_mount: "recessed",
     video_treatment: "original",
     video_depth: 0.55,
@@ -77,6 +78,8 @@ export default function SpaceFrameStudioPage() {
   const [submitting, setSubmitting] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const configureVideoSources = settings.mode === "hybrid" || settings.mode === "ai_premium";
+  const hasVideoOptions = configureVideoSources && files.some((file) => file.isVideo);
 
   useEffect(() => {
     fetchPresets()
@@ -129,6 +132,10 @@ export default function SpaceFrameStudioPage() {
 
   function handleUpdateCaption(id: string, caption: string) {
     setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, caption } : f)));
+  }
+
+  function handleUpdateVideoOptions(id: string, videoOptions: VideoItemOptions) {
+    setFiles((prev) => prev.map((file) => (file.id === id ? { ...file, videoOptions } : file)));
   }
 
   function handleUpdateCampaignCopy(
@@ -243,7 +250,7 @@ export default function SpaceFrameStudioPage() {
             ) : (
               <>
                 <Play className="h-4 w-4 fill-current" />
-                Render {files.length > 0 ? `${files.length} Photo${files.length > 1 ? "s" : ""}` : "Batch"}
+                Render {files.length > 0 ? `${files.length} Item${files.length > 1 ? "s" : ""}` : "Batch"}
               </>
             )}
           </button>
@@ -275,7 +282,7 @@ export default function SpaceFrameStudioPage() {
                   background_config: {
                     ...prevBg,
                     ...dp.bgPatch,
-                    video_display_mode: prevBg.video_display_mode ?? (prevBg.keep_video_background ? "ambient_cover" : "transparent_effects"),
+                    video_display_mode: prevBg.video_display_mode ?? (prevBg.keep_video_background ? "ambient_cover" : "screen_playback"),
                     keep_video_background: prevBg.keep_video_background,
                   },
                 });
@@ -283,6 +290,7 @@ export default function SpaceFrameStudioPage() {
               onSelectPreset={(preset) => {
                 const bg =
                   preset.settings.background_config ?? DEFAULT_SETTINGS.background_config!;
+                const currentBg = settings.background_config ?? DEFAULT_SETTINGS.background_config!;
                 const keepShades = bg.uniform_box === false;
                 setSettings({
                   ...preset.settings,
@@ -291,7 +299,9 @@ export default function SpaceFrameStudioPage() {
                     ...bg,
                     uniform_box: bg.uniform_box ?? true,
                     inner_box: bg.inner_box ?? false,
-                    keep_video_background: bg.keep_video_background ?? false,
+                    video_display_mode: preset.is_system ? currentBg.video_display_mode : bg.video_display_mode,
+                    black_background_color: preset.is_system ? currentBg.black_background_color : bg.black_background_color,
+                    keep_video_background: (preset.is_system ? currentBg.keep_video_background : bg.keep_video_background) ?? false,
                     glow_intensity: keepShades ? bg.glow_intensity : 0.0,
                     rim_light_strength: keepShades ? bg.rim_light_strength : 0.0,
                   },
@@ -304,6 +314,8 @@ export default function SpaceFrameStudioPage() {
 
             <UploadDropzone
               files={files}
+              configureVideoSources={configureVideoSources}
+              defaultBlackColor={settings.background_config?.black_background_color || "#203849"}
               isCampaignMode={settings.mode === "campaign"}
               isRotateTurntable={
                 settings.mode === "rotate360" &&
@@ -312,6 +324,7 @@ export default function SpaceFrameStudioPage() {
               onAddFiles={handleAddFiles}
               onRemoveFile={handleRemoveFile}
               onUpdateCaption={handleUpdateCaption}
+              onUpdateVideoOptions={handleUpdateVideoOptions}
               onUpdateCampaignCopy={handleUpdateCampaignCopy}
               onClearAll={handleClearAll}
             />
@@ -336,6 +349,7 @@ export default function SpaceFrameStudioPage() {
               settings={settings}
               themes={themes}
               firstFile={files[0] || null}
+              videoOptionsPerUpload={hasVideoOptions}
               customBgPreviewUrl={customBgPreviewUrl}
               onSelectCustomBgFile={handleSelectCustomBgFile}
               onChange={setSettings}

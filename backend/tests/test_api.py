@@ -88,6 +88,108 @@ def test_upload_validation_rejects_bad_files(client: TestClient):
     assert res_empty.status_code == 400
 
 
+def test_mixed_videos_use_upload_position_and_individual_box_colors(client, tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from app.pipeline.video_core import decode_video_frame_rgb
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    source = tmp_path / "original.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x131818:s=144x240:r=10:d=1",
+            "-vf", "drawbox=x=44:y=78:w=56:h=84:c=red:t=fill",
+            "-c:v", "libx264", str(source),
+        ],
+        check=True,
+    )
+    files = [("files", ("same-name.mp4", source.read_bytes(), "video/mp4"))] * 3
+    options = {
+        "0": {"source_type": "black_background", "background_color": "#28735F"},
+        "1": {"source_type": "normal"},
+        "2": {"source_type": "black_background", "background_color": "#6938A2"},
+    }
+    invalid = client.post("/jobs", files=files, data={
+        "video_options": json.dumps({"0": {"source_type": "black_background"}}),
+    })
+    assert invalid.status_code == 422
+    response = client.post("/jobs", files=files, data={
+        "settings": json.dumps({
+            "video_quality": "preview",
+            "background_config": {"video_display_mode": "replace_black", "black_background_color": "#664040"},
+        }),
+        "video_options": json.dumps(options),
+    })
+    assert response.status_code == 201, response.text
+    job = _poll_until_done(client, response.json()["id"], timeout_s=30)
+    assert job["completed_items"] == 3, job
+
+    for i, item in enumerate(job["items"]):
+        choice = options[str(i)]
+        assert item["video_options"]["source_type"] == choice["source_type"]
+        assert item["video_options"]["background_color"] == choice.get("background_color")
+        download = client.get(item["output_mp4_url"])
+        assert download.status_code == 200
+        path = tmp_path / f"rendered-{i}.mp4"
+        path.write_bytes(download.content)
+        frame = decode_video_frame_rgb(path)
+        placement = item["video_placement"]
+        y = placement["y"] + placement["height"] // 2
+        x = placement["x"] + placement["width"] // 6 if i == 1 else placement["outer_box"][0] + 8
+        r, g, b = map(int, frame[y, x])
+        if i == 0:
+            assert item["resolved_palette"]["bg_color_1"] == choice["background_color"]
+            assert g > r + 30
+        if i == 1:
+            assert max(r, g, b) < 45
+        if i == 2:
+            assert item["resolved_palette"]["bg_color_1"] == choice["background_color"]
+            assert b > g + 30
+
+
+def test_auto_video_setup_replaces_plain_black_and_preserves_letterboxed_artwork(client, tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    files = []
+    for name, artwork in (
+        ("isolated", "drawbox=x=44:y=78:w=56:h=84:c=red:t=fill"),
+        ("letterboxed", "drawbox=x=0:y=40:w=144:h=160:c=blue:t=fill"),
+    ):
+        path = tmp_path / f"{name}.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=144x240:r=10:d=1",
+                "-vf", artwork, "-c:v", "libx264", str(path),
+            ],
+            check=True,
+        )
+        files.append(("files", (path.name, path.read_bytes(), "video/mp4")))
+    response = client.post("/jobs", files=files, data={
+        "settings": json.dumps({"video_quality": "preview"}),
+        "video_options": json.dumps({"0": {"source_type": "auto"}, "1": {"source_type": "auto"}}),
+    })
+    assert response.status_code == 201, response.text
+    job = _poll_until_done(client, response.json()["id"], timeout_s=30)
+    assert job["completed_items"] == 2, job
+    isolated, finished = job["items"]
+    assert isolated["video_options"]["source_type"] == "auto"
+    choice = isolated["resolved_video_options"]
+    assert choice["source_type"] == "black_background"
+    assert choice["background_color"] == isolated["resolved_palette"]["bg_color_1"]
+    assert finished["resolved_video_options"] == {"source_type": "normal", "background_color": None}
+
+
 def test_batch_job_hybrid_render_and_downloads(client: TestClient):
     img1 = make_synthetic_product_png(size=(320, 480), transparent_bg=True, body_color=(20, 80, 210))
     img2 = make_synthetic_product_png(size=(340, 460), transparent_bg=True, body_color=(210, 50, 40))

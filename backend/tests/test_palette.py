@@ -751,6 +751,137 @@ def test_auto_ad_keeps_shot_edges_and_skips_segmentation(tmp_path, monkeypatch):
     assert last[edge_y, edge_x].min() > 210
 
 
+def test_default_screen_playback_preserves_full_clip_and_audio(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    import app.pipeline.video_keyer as keyer
+    from app.pipeline.video_core import decode_video_frame_rgb
+    from app.schemas.job import RenderSettings
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    def reject_segmentation(*args, **kwargs):
+        raise AssertionError("Screen Playback must keep the uploaded artwork intact")
+
+    monkeypatch.setattr(keyer, "get_rembg_session", reject_segmentation)
+    source = tmp_path / "landscape.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=320x180:r=5:d=31",
+            "-f", "lavfi", "-i", "color=black:s=320x180:r=5:d=1",
+            "-f", "lavfi", "-i", "color=blue:s=320x180:r=5:d=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=33",
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0,"
+            "drawbox=x=0:y=0:w=48:h=40:c=white:t=fill[v]",
+            "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-c:a", "aac", str(source),
+        ],
+        check=True,
+    )
+    _, plan, _, _, result, _ = keyer.export_video_with_enclosure(
+        source.read_bytes(), RenderSettings(video_quality="preview"),
+    )
+    assert result.spec.fps == 5
+    assert result.master_probe.duration_s == 33
+    assert result.alpha_webm_bytes is None
+    assert abs(plan.width / plan.height - 16 / 9) < 0.02
+    assert plan.width > result.spec.width * 0.88
+    output = tmp_path / "screen.mp4"
+    output.write_bytes(result.master_bytes)
+    first = decode_video_frame_rgb(output)
+    black = decode_video_frame_rgb(output, 31 * 5)
+    last = decode_video_frame_rgb(output, result.spec.total_frames - 1)
+    cy, cx = plan.y + plan.height // 2, plan.x + plan.width // 2
+    assert first[cy, cx, 0] > 230
+    assert black[cy, cx].max() < 10
+    assert last[cy, cx, 2] > 230
+    assert first[plan.y + 10, plan.x + 14].min() > 145
+    assert last[plan.y + 10, plan.x + 14].min() > 145
+    assert first[plan.y + 10, plan.x - 4, 1] < 70
+    assert last[plan.y + 10, plan.x - 4, 1] < 70
+    assert first[plan.y - 45, cx, 0] > 160
+    assert last[plan.y - 45, cx, 2] > 160
+    audio_codec = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=codec_name", "-of", "csv=p=0", str(output)],
+        text=True,
+    )
+    assert audio_codec.strip() == "aac"
+
+
+def test_screen_recess_lights_all_four_walls():
+    from app.pipeline.video_preserved import _screen_recess_shade
+
+    shade = _screen_recess_shade(480, 854, 0.55)
+    for level in (0, 110, 245):
+        flat = Image.new("RGBA", shade.size, (level, level, level, 255))
+        picture = np.asarray(Image.alpha_composite(flat, shade))[..., 1]
+        assert picture[427, 240] == level
+        # Check the rendered contrast perpendicular to each of the four seams.
+        edges = (picture[427, :54], picture[427, 420:], picture[:130, 240], picture[712:, 240])
+        if level == 0:
+            assert all(edge.max() >= 35 for edge in edges)
+        else:
+            assert all(int(edge.max()) - int(edge.min()) >= 30 for edge in edges)
+
+
+def test_replace_black_uses_selected_color_and_keeps_dark_subject_details(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    import app.pipeline.video_keyer as keyer
+    from app.pipeline.video_core import decode_video_frame_rgb
+    from app.schemas.job import RenderSettings
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    def reject_segmentation(*args, **kwargs):
+        raise AssertionError("A plain black backdrop should use the dedicated key")
+
+    monkeypatch.setattr(keyer, "get_rembg_session", reject_segmentation)
+    source = tmp_path / "black_backdrop.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x131818:s=144x240:r=10:d=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-vf", "drawbox=x=44:y=78:w=56:h=84:c=red:t=fill,drawbox=x=61:y=108:w=22:h=24:c=black:t=fill",
+            "-c:v", "libx264", "-c:a", "aac", str(source),
+        ],
+        check=True,
+    )
+    _, plan, _, _, result, _ = keyer.export_video_with_enclosure(
+        source.read_bytes(),
+        RenderSettings(
+            video_quality="preview",
+            background_config={"video_display_mode": "replace_black", "black_background_color": "#297863"},
+        ),
+    )
+    output = tmp_path / "colored.mp4"
+    output.write_bytes(result.master_bytes)
+    frame = decode_video_frame_rgb(output)
+    red = (frame[..., 0] > 150) & (frame[..., 1] < 60) & (frame[..., 2] < 60)
+    ys, xs = np.where(red)
+    assert xs.size
+    cy, cx = (int(ys.min()) + int(ys.max())) // 2, (int(xs.min()) + int(xs.max())) // 2
+    assert frame[cy, cx].max() < 45
+    backdrop = frame[cy, 38].astype(int)
+    assert backdrop[1] > backdrop[0] + 35 and backdrop[1] > 65
+    assert result.master_probe.duration_s == 2
+    assert result.master_probe.nb_frames == 20
+    audio = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=codec_name", "-of", "csv=p=0", str(output)],
+        text=True,
+    )
+    assert audio.strip() == "aac"
+
+
 def test_box_shadow_tracks_the_product_instead_of_detached_effects():
     from app.pipeline.video_keyer import _shadow_subject_bounds
 
@@ -762,5 +893,35 @@ def test_box_shadow_tracks_the_product_instead_of_detached_effects():
     assert _shadow_subject_bounds(alpha) == (44.5, 40.0, 100.0)
 
 
+def test_subject_motion_anchors_tall_subjects_and_keeps_approach_inside_opening():
+    from PIL import ImageDraw
+
+    from app.pipeline.video_subject_framing import SubjectMotion
+
+    def cutout(bounds):
+        frame = Image.new("RGBA", (240, 240))
+        ImageDraw.Draw(frame).rectangle(bounds, fill="white")
+        return frame
+
+    opening = (20, 20, 580, 940)
+    standing = [cutout((80, 26, 157, 224)), cutout((91, 22, 173, 232))]
+    walk = SubjectMotion.from_samples(standing, opening, 760, 920, (240, 240), 0.72)
+    assert walk.grounded
+    for time, subject in enumerate(standing):
+        plan, region, present = walk.place(subject, time)
+        assert present
+        contact_y = plan.y + region.getchannel("A").getbbox()[3]
+        assert 760 < contact_y < 920
+        assert abs(plan.shadow_cy - contact_y) < 18
+        assert plan.y >= opening[1]
+
+    approach = [cutout((90, 100, 150, 150)), cutout((55, 70, 190, 170)), cutout((0, 0, 239, 239))]
+    floating = SubjectMotion.from_samples(approach, opening, 760, 920, (240, 240), 0.72)
+    assert not floating.grounded
+    _, first, _ = floating.place(approach[0], 0)
+    left, _, right, _ = first.getchannel("A").getbbox()
+    assert right - left >= 0.45 * (opening[2] - opening[0])
+    plan, last, _ = floating.place(approach[-1], 1)
+    assert (plan.x, plan.y, plan.x + last.width, plan.y + last.height) == opening
 
 

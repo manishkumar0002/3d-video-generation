@@ -2,7 +2,7 @@
 
 import { AlertCircle, Film, ImagePlus, Trash2, UploadCloud } from "lucide-react";
 import { useRef, useState } from "react";
-import { QueuedLocalFile } from "@/types/studio";
+import { QueuedLocalFile, VideoItemOptions } from "@/types/studio";
 
 const MAX_IMAGE_SIZE_BYTES = 15 * 1024 * 1024;
 const MAX_VIDEO_SIZE_BYTES = 150 * 1024 * 1024;
@@ -15,9 +15,12 @@ interface UploadDropzoneProps {
   files: QueuedLocalFile[];
   isCampaignMode?: boolean;
   isRotateTurntable?: boolean;
+  configureVideoSources: boolean;
+  defaultBlackColor: string;
   onAddFiles: (newFiles: QueuedLocalFile[]) => void;
   onRemoveFile: (id: string) => void;
   onUpdateCaption: (id: string, caption: string) => void;
+  onUpdateVideoOptions: (id: string, options: VideoItemOptions) => void;
   onUpdateCampaignCopy?: (
     id: string,
     field: "headline" | "subtext" | "ctaTag",
@@ -30,9 +33,12 @@ export function UploadDropzone({
   files,
   isCampaignMode = false,
   isRotateTurntable = false,
+  configureVideoSources,
+  defaultBlackColor,
   onAddFiles,
   onRemoveFile,
   onUpdateCaption,
+  onUpdateVideoOptions,
   onUpdateCampaignCopy,
   onClearAll,
 }: UploadDropzoneProps) {
@@ -80,7 +86,7 @@ export function UploadDropzone({
           errors.push(
             isCampaignMode
               ? `${file.name}: only JPG, PNG, or WEBP allowed in Campaign mode.`
-              : `${file.name}: upload JPG/PNG/WEBP photos or MP4/MOV/WEBM black-background videos.`
+              : `${file.name}: upload JPG/PNG/WEBP photos or MP4/MOV/WEBM videos.`
           );
           return;
         }
@@ -126,7 +132,7 @@ export function UploadDropzone({
               ? "Drop 1 turntable video (10-30s MP4/MOV/WEBM) OR 24-72 multi-angle photos."
               : isCampaignMode
               ? "Drag and drop 1 to 50 product photos (JPG, PNG, WEBP, max 15 MB each)."
-              : "Drop product photos (JPG/PNG/WEBP) or black-background videos (MP4/MOV/WEBM)."}
+              : "Drop product photos (JPG/PNG/WEBP) or videos (MP4/MOV/WEBM)."}
           </p>
         </div>
         {files.length > 0 && (
@@ -169,7 +175,7 @@ export function UploadDropzone({
             ? "Drop turntable video or photos"
             : isCampaignMode
             ? "Drop product photos here"
-            : "Drop product photos or black-bg videos here"}
+            : "Drop product photos or videos here"}
           , or{" "}
           <span className="text-amber-300 underline">browse</span>
         </p>
@@ -178,7 +184,7 @@ export function UploadDropzone({
             ? "Turntable preserves exact product pixels; Quick 3D accepts 1 photo"
             : isCampaignMode
             ? "Logos and printed text stay pixel-identical in Campaign mode"
-            : "Black-background videos play directly inside the 3D SpaceFrame box backdrop"}
+            : "Studio adapts the box to each video. You can also set each video type yourself."}
         </p>
         <input
           ref={inputRef}
@@ -246,6 +252,47 @@ export function UploadDropzone({
                 <p className="truncate text-[11px] font-medium text-slate-300" title={item.file.name}>
                   {item.file.name}
                 </p>
+                {configureVideoSources && item.isVideo && (
+                  <fieldset className="mt-2 space-y-1">
+                    <legend className="mb-1 text-[11px] text-slate-300">
+                      Video type
+                    </legend>
+                    {([
+                      { type: "auto", label: "Auto" },
+                      { type: "normal", label: "Normal Video" },
+                      { type: "black_background", label: "Black Background Video" },
+                    ] as const).map(({ type, label }) => (
+                      <label key={type} className="flex min-h-7 cursor-pointer items-center gap-1.5 rounded border border-slate-800 bg-slate-900 px-1.5 py-1 text-[10px] text-slate-200">
+                        <input
+                          type="radio"
+                          name={`source-${item.id}`}
+                          checked={(item.videoOptions?.source_type ?? "auto") === type}
+                          onChange={() => onUpdateVideoOptions(item.id, {
+                            source_type: type,
+                            background_color: item.videoOptions?.background_color ??
+                              (type === "black_background" ? defaultBlackColor : undefined),
+                          })}
+                          className="shrink-0 accent-amber-400"
+                        />
+                        {label}
+                      </label>
+                    ))}
+                    {item.videoOptions?.source_type === "black_background" && (
+                      <label className="flex cursor-pointer flex-wrap items-center justify-between gap-1 rounded border border-slate-700 px-1.5 py-1 text-[10px] text-slate-200">
+                        Box color
+                        <input
+                          type="color"
+                          value={item.videoOptions.background_color ?? defaultBlackColor}
+                          onChange={(e) => onUpdateVideoOptions(item.id, {
+                            source_type: "black_background",
+                            background_color: e.target.value.toUpperCase(),
+                          })}
+                          className="h-6 w-8 cursor-pointer rounded bg-transparent"
+                        />
+                      </label>
+                    )}
+                  </fieldset>
+                )}
                 {!isCampaignMode && !isRotateTurntable ? (
                   <input
                     type="text"

@@ -19,7 +19,7 @@ PaletteStrategy = Literal[
 
 BackgroundMode = Literal["auto", "strategy", "manual"]
 BatchPaletteMode = Literal["brand", "product"]
-VideoDisplayMode = Literal["auto_ad", "original_in_box", "key_black_bg", "transparent_effects", "ambient_cover"]
+VideoDisplayMode = Literal["screen_playback", "replace_black", "auto_ad", "original_in_box", "key_black_bg", "transparent_effects", "ambient_cover"]
 DisplayMount = Literal["recessed", "floating", "full_interior"]
 VideoTreatment = Literal["original", "dark_display", "charcoal_env", "neutral_env", "solid_env"]
 
@@ -77,7 +77,8 @@ class BackgroundConfig(BaseModel):
     uniform_box: bool = False
     inner_box: bool = False
     keep_video_background: bool = False
-    video_display_mode: VideoDisplayMode = "key_black_bg"
+    video_display_mode: VideoDisplayMode = "screen_playback"
+    black_background_color: str | None = None
     video_lossless_export: bool = False
     display_mount: DisplayMount = "recessed"
     video_treatment: VideoTreatment = "original"
@@ -96,7 +97,7 @@ class BackgroundConfig(BaseModel):
                 data["video_display_mode"] = "ambient_cover"
         return data
 
-    @field_validator("custom_accent", "manual_bg_color_1", "manual_bg_color_2")
+    @field_validator("custom_accent", "manual_bg_color_1", "manual_bg_color_2", "black_background_color")
     @classmethod
     def validate_opt_hex(cls, value: str | None) -> str | None:
         if value is None or not value.strip():

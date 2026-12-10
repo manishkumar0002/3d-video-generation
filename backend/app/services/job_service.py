@@ -14,7 +14,8 @@ from pathlib import Path
 
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image, ImageOps
-from sqlalchemy import select
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings, get_settings
@@ -29,13 +30,13 @@ from app.pipeline.quality import compute_masked_ssim
 from app.pipeline.rotate_export import export_rotate360_bundle, generate_interactive_html_viewer
 from app.pipeline.video import export_floating_mp4_detailed, export_spaceframe_360_bundle
 from app.pipeline.video_core import EncodedVideoResult, VideoProbeResult
-from app.pipeline.video_keyer import export_video_with_enclosure, is_video_asset
+from app.pipeline.video_keyer import choose_automatic_video_options, export_video_with_enclosure, is_video_asset
 from app.pipeline.videowall import render_bezel_overlay_preview, split_master_into_tiles
 from app.providers.base import ProviderNotConfiguredError, ProviderRequestError
 from app.providers.factory import get_ai_provider
 from app.providers.rotator import get_rotator_provider
 from app.schemas.campaign import CampaignConfig, CampaignItemTextOverride
-from app.schemas.job import JobItemResponse, JobResponse, RenderSettings, TileOutputInfo
+from app.schemas.job import JobItemResponse, JobResponse, RenderSettings, TileOutputInfo, VideoItemOptions
 from app.schemas.palette import PaletteSuggestion
 from app.schemas.rotate import RotateConfig
 from app.services.theme_service import get_theme_by_id
@@ -148,6 +149,8 @@ def serialize_job(job: Job) -> JobResponse:
                 attempts=item.attempts,
                 error_message=item.error_message,
                 input_url=f"{base_preview}?kind=input",
+                video_options=cmeta.get("video_options"),
+                resolved_video_options=cmeta.get("resolved_video_options"),
                 cutout_url=f"{base_preview}?kind=cutout" if item.cutout_key else None,
                 output_png_url=f"{base_dl}&format=png" if item.output_png_key else None,
                 output_jpg_url=f"{base_dl}&format=jpg" if item.output_jpg_key else None,
@@ -197,7 +200,15 @@ def serialize_job(job: Job) -> JobResponse:
 
 def recalculate_job_status(db: Session, job_id: str) -> None:
     """Recompute job counters and aggregate status from its items."""
-    job = db.scalar(select(Job).options(selectinload(Job.items)).where(Job.id == job_id))
+    # Serialize recounts for the same job before reading item statuses. SQLite
+    # acquires a write lock here, and PostgreSQL locks the matching job row.
+    db.execute(update(Job).where(Job.id == job_id).values(updated_at=Job.updated_at))
+    job = db.scalar(
+        select(Job)
+        .options(selectinload(Job.items))
+        .where(Job.id == job_id)
+        .execution_options(populate_existing=True)
+    )
     if job is None:
         return
 
@@ -230,6 +241,7 @@ async def create_batch_job(
     campaign_overrides_raw: str | None = None,
     rotate_config_raw: str | None = None,
     custom_background: UploadFile | None = None,
+    video_options_raw: str | None = None,
 ) -> tuple[Job, list[str]]:
     """Validate uploaded images/videos, persist inputs, and create Job + JobItem rows."""
     if not files:
@@ -292,6 +304,26 @@ async def create_batch_job(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Invalid campaign_overrides JSON: {exc}",
             ) from exc
+
+    per_item_video: dict[int, VideoItemOptions] = {}
+    if video_options_raw:
+        try:
+            per_item_video = TypeAdapter(dict[int, VideoItemOptions]).validate_json(video_options_raw)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid video options: {exc.errors()[0]['msg']}",
+            ) from exc
+        for index in per_item_video:
+            if (
+                render_settings.mode not in ("hybrid", "ai_premium")
+                or not 0 <= index < len(files)
+                or not is_video_asset(files[index].filename, files[index].content_type)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Video options at upload index {index} require a Studio video.",
+                )
 
     job_id = str(uuid.uuid4())
     if custom_background is not None:
@@ -410,6 +442,8 @@ async def create_batch_job(
             meta_init: dict = {}
             if is_vid_upload:
                 meta_init["is_video_input"] = True
+                if idx in per_item_video:
+                    meta_init["video_options"] = per_item_video[idx].model_dump()
             if ov:
                 meta_init.update(
                     {
@@ -576,8 +610,22 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
             ssim_score = seq_out.front_ssim_score
             logo_warning = bool(ssim_score is not None and ssim_score < AI_SSIM_WARNING_THRESHOLD)
 
-        elif _parse_campaign_meta(item).get("is_video_input") or is_video_asset(item.input_key):
+        elif existing_meta.get("is_video_input") or is_video_asset(item.input_key):
             input_bytes = storage.get_bytes(item.input_key)
+            video_options = existing_meta.get("video_options")
+            resolved_video_options = None
+            if video_options:
+                options = VideoItemOptions.model_validate(video_options)
+                if options.source_type == "auto":
+                    options = choose_automatic_video_options(input_bytes, render_settings)
+                    resolved_video_options = options.model_dump()
+                use_custom_color = options.source_type == "black_background"
+                background = render_settings.background_config.model_copy(update={
+                    "video_display_mode": "replace_black" if use_custom_color else "screen_playback",
+                    "black_background_color": options.background_color if use_custom_color else None,
+                    "uniform_box": False if use_custom_color else render_settings.background_config.uniform_box,
+                })
+                render_settings = render_settings.model_copy(update={"background_config": background})
             custom_bg_img: Image.Image | None = None
             bg_img_key = render_settings.background_config.custom_bg_image_key
             if (
@@ -650,6 +698,10 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
                     "video_frameless": bool(getattr(vid_bg_cfg, "video_frameless", False)),
                 },
             }
+            if video_options:
+                vid_meta["video_options"] = video_options
+            if resolved_video_options is not None:
+                vid_meta["resolved_video_options"] = resolved_video_options
             if enclosure_key:
                 vid_meta["enclosure_key"] = enclosure_key
             if enc_vid.alpha_webm_bytes is not None:

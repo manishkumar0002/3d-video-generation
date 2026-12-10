@@ -300,7 +300,20 @@ function ItemCard({
                 SSIM {(item.ssim_score * 100).toFixed(1)}%
               </span>
             )}
-            {item.resolved_palette && (
+            {item.resolved_video_options && (
+              <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                {item.resolved_video_options.background_color ? (
+                  <>
+                    <span
+                      className="h-2.5 w-2.5 rounded-full border border-white/25"
+                      style={{ backgroundColor: item.resolved_video_options.background_color }}
+                    />
+                    Auto box {item.resolved_video_options.background_color}
+                  </>
+                ) : "Auto · Original background"}
+              </span>
+            )}
+            {item.resolved_palette && !item.resolved_video_options && (
               <span
                 className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300"
                 title={`ΔE ${item.resolved_palette.contrast_delta_e}`}

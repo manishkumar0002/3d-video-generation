@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.campaign import CampaignConfig
 from app.schemas.palette import BackgroundConfig, PaletteSuggestion
@@ -67,6 +67,17 @@ class RenderSettings(BaseModel):
         return stripped if stripped else None
 
 
+class VideoItemOptions(BaseModel):
+    source_type: Literal["auto", "normal", "black_background"]
+    background_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+
+    @model_validator(mode="after")
+    def validate_background_color(self):
+        if self.source_type == "black_background" and not self.background_color:
+            raise ValueError("Choose a background color for the black-background video.")
+        return self
+
+
 class TileOutputInfo(BaseModel):
     """Download links for a single video-wall screen tile."""
 
@@ -90,6 +101,8 @@ class JobItemResponse(BaseModel):
     attempts: int
     error_message: str | None = None
     input_url: str
+    video_options: VideoItemOptions | None = None
+    resolved_video_options: VideoItemOptions | None = None
     cutout_url: str | None = None
     output_png_url: str | None = None
     output_jpg_url: str | None = None

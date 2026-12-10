@@ -37,8 +37,9 @@ from app.pipeline.video_core import (
 from app.pipeline.video_matte import (
     recover_video_effects, repair_subject_keyframes, stabilize_subject_mask, video_shot_boundaries,
 )
-from app.pipeline.video_preserved import export_preserved_video
-from app.schemas.job import RenderSettings
+from app.pipeline.video_preserved import _screen_recess_shade, _screen_source_info, export_preserved_video
+from app.pipeline.video_subject_framing import SubjectMotion
+from app.schemas.job import RenderSettings, VideoItemOptions
 from app.schemas.palette import PaletteSuggestion
 from app.templates.generator import (
     _compute_geometry,
@@ -117,7 +118,9 @@ def detect_dark_background(sample_frames_rgb: list[np.ndarray]) -> tuple[bool, n
     return is_dark, bg_rgb.astype(np.float32)
 
 
-def _inspect_ad_source(path: Path) -> tuple[int, float, list[np.ndarray]]:
+def _inspect_ad_source(
+    path: Path, *, sample_full_clip: bool = False, sample_count: int = 7, sample_max_edge: int | None = None,
+) -> tuple[int, float, list[np.ndarray]]:
     """Seek a few frames for automatic routing without decoding the full upload."""
     cap = cv2.VideoCapture(str(path))
     try:
@@ -129,10 +132,18 @@ def _inspect_ad_source(path: Path) -> tuple[int, float, list[np.ndarray]]:
         stream_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         count = max(0, int(stream_count)) if np.isfinite(stream_count) else 0
         samples = []
-        for i in np.linspace(0, max(0, min(count, int(rate * 30)) - 1), min(7, max(1, count)), dtype=int):
+        sampled_count = count if sample_full_clip else min(count, int(rate * 30))
+        for i in np.linspace(0, max(0, sampled_count - 1), min(sample_count, max(1, sampled_count)), dtype=int):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
             ok, frame = cap.read()
             if ok:
+                height, width = frame.shape[:2]
+                if sample_max_edge and max(height, width) > sample_max_edge:
+                    scale = sample_max_edge / max(height, width)
+                    frame = cv2.resize(
+                        frame, (max(1, round(width * scale)), max(1, round(height * scale))),
+                        interpolation=cv2.INTER_AREA,
+                    )
                 samples.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         if not samples:
             raise ValueError("Uploaded video contains no readable frames.")
@@ -165,6 +176,9 @@ def key_dark_background_frame(
     low_thresh: float = 14.0,
     high_thresh: float = 64.0,
     preserve_effects: bool = False,
+    *,
+    background_threshold: float = 22.0,
+    seal_gaps: int = 0,
 ) -> Image.Image:
     """Remove exterior dark/black background and smooth glow halos while keeping interior subject details 100% solid."""
     h, w = frame_rgb.shape[:2]
@@ -176,7 +190,11 @@ def key_dark_background_frame(
 
     # 1. Border-connected exterior background flood fill so enclosed dark body details
     #    (eyes, open mouth, black tiger stripes, dark chest/belly) NEVER become transparent holes.
-    bg_candidate = (sig <= 22.0).astype(np.uint8)
+    visible = (sig > background_threshold).astype(np.uint8)
+    if seal_gaps:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (seal_gaps, seal_gaps))
+        visible = cv2.morphologyEx(visible, cv2.MORPH_CLOSE, kernel)
+    bg_candidate = 1 - visible
     padded = np.pad(bg_candidate, ((1, 1), (1, 1)), mode="constant", constant_values=1)
     ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
     cv2.floodFill(padded, ff_mask, (0, 0), 2, flags=4)
@@ -250,6 +268,118 @@ def key_dark_background_frame(
         ]
     )
     return Image.fromarray(rgba, mode="RGBA")
+
+
+def _replacement_cutout(frame: np.ndarray, background_rgb: np.ndarray) -> Image.Image:
+    # Retain dim highlights and enclosed black details as well as solid subjects.
+    pure_black = background_rgb.max() < 8
+    gap_width = 0.038 if pure_black else 0.016
+    return key_dark_background_frame(
+        frame, background_rgb, low_thresh=7.0, high_thresh=45.0, preserve_effects=True,
+        background_threshold=4.0 if pure_black else 8.0,
+        seal_gaps=max(3, round(min(frame.shape[:2]) * gap_width) | 1),
+    )
+
+
+def _detect_isolated_black_backdrop(samples: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | None:
+    """Recognize a flat neutral backdrop across the clip, including inside its outer borders."""
+    dark, background = detect_dark_background(samples)
+    if not dark or background.max() > 36 or np.ptp(background) > 14:
+        return None
+
+    matching_frames = 0
+    subjects = []
+    for frame in samples:
+        height, width = frame.shape[:2]
+        dy, dx = max(1, round(height * 0.055)), max(1, round(width * 0.055))
+        deviation = np.max(np.abs(frame.astype(np.float32) - background), axis=2)
+        close = deviation <= 8
+        # Three sides must agree beyond the outermost pixels. Black letterbox
+        # bars alone cannot make a finished ad look like an isolated subject.
+        edges = (close[dy, :], close[-dy - 1, :], close[:, dx], close[:, -dx - 1])
+        if close.mean() < 0.28 or sum(edge.mean() >= 0.66 for edge in edges) < 3:
+            continue
+        matching_frames += 1
+        foreground = float((deviation >= 24).mean())
+        if foreground >= 0.004:
+            subjects.append((foreground, frame))
+
+    if matching_frames < 0.76 * len(samples) or len(subjects) < 0.55 * len(samples):
+        return None
+    subjects.sort(key=lambda subject: subject[0])
+    return subjects[len(subjects) // 2][1], background
+
+
+def choose_automatic_video_options(video_bytes: bytes, settings: RenderSettings) -> VideoItemOptions:
+    """Preserve finished videos and pick a contrasting chamber color for black backdrops."""
+    with tempfile.TemporaryDirectory(prefix="sf_auto_scene_") as tmp:
+        source = Path(tmp) / "source"
+        source.write_bytes(video_bytes)
+        _, _, samples = _inspect_ad_source(
+            source, sample_full_clip=True, sample_count=13, sample_max_edge=400,
+        )
+    detected = _detect_isolated_black_backdrop(samples)
+    if detected is None:
+        return VideoItemOptions(source_type="normal")
+    frame, background = detected
+    palette_settings = settings.model_copy(update={
+        "background_config": settings.background_config.model_copy(update={"mode": "auto", "strategy": "auto"}),
+    })
+    cutout = _replacement_cutout(frame, background)
+    palette, _ = resolve_hybrid_palette(cutout, palette_settings)
+    if palette is None:
+        return VideoItemOptions(source_type="black_background", background_color="#203849")
+
+    # Keep the palette hue in a subdued wall finish, with a lighter chamber for
+    # dark subjects and a darker chamber for bright subjects.
+    pixels = np.asarray(cutout)
+    foreground = pixels[pixels[..., 3] >= 128, :3].astype(np.float32)
+    luma_weights = np.array([0.2126, 0.7152, 0.0722])
+    luma = float(np.median(np.sum(foreground * luma_weights, axis=1))) if foreground.size else 128.0
+    wall_luma = 140 + 0.32 * luma if luma <= 104 else 48 + 0.10 * (luma - 104)
+    tint = np.array(hex_to_rgb(palette.bg_color_1), dtype=np.float32)
+    tint_scale = min(3.0, 40.0 / max(1.0, float(np.ptp(tint))))
+    wall = np.clip(np.rint(wall_luma + (tint - np.sum(tint * luma_weights)) * tint_scale), 0, 255).astype(int)
+    return VideoItemOptions(
+        source_type="black_background",
+        background_color="#{:02X}{:02X}{:02X}".format(*wall),
+    )
+
+
+def _stream_black_cutouts(
+    video_bytes: bytes, size: tuple[int, int], fps: int, frame_count: int, background_rgb: np.ndarray,
+) -> Iterator[Image.Image]:
+    """Decode at the export rate and keep only one keyed frame in memory."""
+    width, height = size
+    frame_bytes = width * height * 3
+    with tempfile.TemporaryDirectory(prefix="sf_black_") as tmp:
+        source = Path(tmp) / "source"
+        source.write_bytes(video_bytes)
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(source),
+                "-map", "0:v:0", "-vf", f"fps={fps},scale={width}:{height}:flags=lanczos,"
+                "tpad=stop_mode=clone:stop_duration=1",
+                "-frames:v", str(frame_count), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+            ],
+            stdout=subprocess.PIPE, stderr=errors,
+        ) as decoder:
+            try:
+                assert decoder.stdout is not None
+                for _ in range(frame_count):
+                    raw = decoder.stdout.read(frame_bytes)
+                    if len(raw) != frame_bytes:
+                        errors.seek(0)
+                        detail = errors.read().decode(errors="replace").strip()
+                        raise RuntimeError(f"Could not decode the full black-background clip. {detail}")
+                    pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3)
+                    yield _replacement_cutout(pixels, background_rgb)
+                if decoder.wait(timeout=10):
+                    errors.seek(0)
+                    raise RuntimeError(f"Video decoding failed: {errors.read().decode(errors='replace').strip()}")
+            finally:
+                if decoder.poll() is None:
+                    decoder.kill()
 
 
 def _extract_universal_video_keyed_frames(
@@ -496,11 +626,16 @@ def export_video_with_enclosure(
         progress_cb("decode", 10)
     bg_cfg = settings.background_config
     video_mode = bg_cfg.video_display_mode
-    if video_mode == "auto_ad":
+    if video_mode in ("screen_playback", "auto_ad"):
         with tempfile.TemporaryDirectory(prefix="sf_ad_") as tmp:
             source = Path(tmp) / "uploaded-video"
             source.write_bytes(video_bytes)
             fps, duration_s, samples = _inspect_ad_source(source)
+            if video_mode == "screen_playback":
+                return export_preserved_video(
+                    source, samples[len(samples) // 3], fps, duration_s,
+                    settings, caption, custom_bg_image, progress_cb,
+                )
             is_dark, black = detect_dark_background(samples)
             should_preserve = not is_dark or black.max() > 24.0
             if duration_s > 0 and should_preserve:
@@ -510,14 +645,34 @@ def export_video_with_enclosure(
                 )
         video_mode = "original_in_box" if should_preserve else "transparent_effects"
 
-    raw_frames, src_fps = extract_video_frames_with_fps(
-        video_bytes,
-        max_edge=1280 if settings.video_quality == "preview" and not bg_cfg.video_lossless_export else None,
-    )
-    n_frames = len(raw_frames)
+    replace_black = video_mode == "replace_black"
+    if replace_black:
+        max_edge = 960 if settings.video_quality == "preview" else 1280
+        with tempfile.TemporaryDirectory(prefix="sf_black_probe_") as tmp:
+            source = Path(tmp) / "uploaded-video"
+            source.write_bytes(video_bytes)
+            src_fps, duration_s, samples = _inspect_ad_source(
+                source, sample_full_clip=True, sample_count=28, sample_max_edge=max_edge,
+            )
+            is_dark_bg, bg_rgb = detect_dark_background(samples)
+            if not is_dark_bg or bg_rgb.max() > 48 or np.ptp(bg_rgb) > 18:
+                raise ValueError("Replace Black requires a plain black or near-black backdrop.")
+            rep_index = len(samples) // 3
+            rep_time = rep_index / max(1, len(samples) - 1)
+            sample = samples[rep_index]
+            src_fps, duration_s, display_aspect = _screen_source_info(source, sample, src_fps, duration_s)
+        subject_h = min(max_edge, round(max_edge / display_aspect), sample.shape[0])
+        subject_size = (max(2, round(subject_h * display_aspect)), max(2, subject_h))
+        n_frames = round(duration_s * src_fps)
+    else:
+        raw_frames, src_fps = extract_video_frames_with_fps(
+            video_bytes,
+            max_edge=1280 if settings.video_quality == "preview" and not bg_cfg.video_lossless_export else None,
+        )
+        n_frames = len(raw_frames)
+        sample_step = max(1, n_frames // 8)
+        is_dark_bg, bg_rgb = detect_dark_background(raw_frames[::sample_step][:8])
 
-    sample_step = max(1, n_frames // 8)
-    is_dark_bg, bg_rgb = detect_dark_background(raw_frames[::sample_step][:8])
     logger.info(
         "SpaceFrame video-in-box: %d frames @ %dfps (mode=%s, dark_bg=%s)",
         n_frames,
@@ -771,7 +926,11 @@ def export_video_with_enclosure(
         return rep_final_img, full_plan, rep_cutout_rgba, resolved_palette, encoded_full, None
 
     preserve_effects = video_mode == "transparent_effects"
-    if video_mode == "key_black_bg" or preserve_effects:
+    if replace_black:
+        rep_cutout = _replacement_cutout(cv2.resize(sample, subject_size, interpolation=cv2.INTER_AREA), bg_rgb)
+        is_grounded = False
+        use_keyed = True
+    elif video_mode == "key_black_bg" or preserve_effects:
         if progress_cb:
             progress_cb("keying", 18)
         use_fast_dark_key = False
@@ -856,14 +1015,24 @@ def export_video_with_enclosure(
     video_depth = float(max(0.0, min(1.0, getattr(bg_cfg, "video_depth", 0.55))))
     video_frameless = bool(getattr(bg_cfg, "video_frameless", False))
 
-    resolved_palette, _ = resolve_hybrid_palette(rep_cutout, settings)
+    palette_settings = settings
+    if replace_black:
+        color = bg_cfg.black_background_color or "#203849"
+        palette_settings = settings.model_copy(update={
+            "background_config": bg_cfg.model_copy(update={
+                "mode": "manual", "manual_bg_color_1": color, "manual_bg_color_2": color,
+            }),
+        })
+    resolved_palette, _ = resolve_hybrid_palette(rep_cutout, palette_settings)
     eff_bg1 = resolved_palette.bg_color_1 if resolved_palette else None
     eff_bg2 = resolved_palette.bg_color_2 if resolved_palette else None
     eff_accent = resolved_palette.accent_color if resolved_palette else bg_cfg.custom_accent
     eff_cap_rgb = hex_to_rgb(resolved_palette.text_color) if resolved_palette else (42, 45, 52)
     eff_custom_bg = custom_bg_image if bg_cfg.custom_bg_mode == "image" else None
 
-    if video_treatment == "dark_display":
+    if replace_black:
+        eff_custom_bg = None
+    elif video_treatment == "dark_display":
         eff_bg1 = "#0E1016"
         eff_bg2 = "#181C26"
         eff_cap_rgb = (232, 234, 242)
@@ -888,7 +1057,8 @@ def export_video_with_enclosure(
         luma = (0.299 * sr + 0.587 * sg + 0.114 * sb) / 255.0
         eff_cap_rgb = (36, 39, 46) if luma > 0.55 else (234, 236, 242)
 
-    duration_s = round(max(1.0, min(30.0, n_frames / float(src_fps))), 3)
+    if not replace_black:
+        duration_s = round(max(1.0, min(30.0, n_frames / float(src_fps))), 3)
     req_w, req_h = get_canvas_size(settings.aspect_ratio, settings.output_size)
     spec = resolve_encode_spec(
         requested_width=req_w,
@@ -1012,6 +1182,11 @@ def export_video_with_enclosure(
         int(round(geom.outer_box[2] * sx_ratio)),
         int(round(geom.outer_box[3] * sy_ratio)),
     )
+    if replace_black and video_depth > 0 and not bg_cfg.uniform_box:
+        ox0, oy0, ox1, oy1 = scaled_outer
+        shade = _screen_recess_shade(ox1 - ox0, oy1 - oy0, video_depth)
+        chamber = Image.fromarray(base_arr[oy0:oy1, ox0:ox1]).convert("RGBA")
+        base_arr[oy0:oy1, ox0:ox1] = np.asarray(Image.alpha_composite(chamber, shade).convert("RGB"))
     bx0 = int(round(geom.back_box[0] * sx_ratio))
     by0 = int(round(geom.back_box[1] * sy_ratio))
     bx1 = int(round(geom.back_box[2] * sx_ratio))
@@ -1020,8 +1195,9 @@ def export_video_with_enclosure(
     if use_keyed:
         # Clip strictly inside the full box opening with breathing margin (never touching/overlapping outer frame)
         ox0_s, oy0_s, ox1_s, oy1_s = scaled_outer
-        pad_sx = max(12, int(round((ox1_s - ox0_s) * 0.045)))
-        pad_sy = max(16, int(round((oy1_s - oy0_s) * 0.045)))
+        margin = 0.018 if replace_black else 0.045
+        pad_sx = max(12, int(round((ox1_s - ox0_s) * margin)))
+        pad_sy = max(16, int(round((oy1_s - oy0_s) * margin)))
         clip_x0, clip_y0, clip_x1, clip_y1 = ox0_s + pad_sx, oy0_s + pad_sy, ox1_s - pad_sx, oy1_s - pad_sy
     else:
         clip_x0, clip_y0, clip_x1, clip_y1 = bx0, by0, bx1, back_bot
@@ -1349,8 +1525,27 @@ def export_video_with_enclosure(
         )
         return rep_final_img, scaled_plan, rep_resized_cutout, resolved_palette, encoded, enclosure_img
 
-    def _composite_single(fg_rgba: Image.Image) -> np.ndarray:
-        resized_fg = fg_rgba.resize((sw, sh), Image.Resampling.LANCZOS)
+    motion = None
+    if replace_black:
+        analysis_scale = min(1.0, 480 / max(subject_size))
+        analysis_size = tuple(max(2, round(dim * analysis_scale)) for dim in subject_size)
+        motion = SubjectMotion.from_samples(
+            [_replacement_cutout(cv2.resize(frame, analysis_size, interpolation=cv2.INTER_AREA), bg_rgb)
+             for frame in samples],
+            (clip_x0, clip_y0 + round(cap_off_raw * sy_ratio), clip_x1, clip_y1),
+            back_bot, min(clip_y1, outer_bot), subject_size, ps,
+        )
+
+    def _composite_single(fg_rgba: Image.Image, time: float = 0) -> np.ndarray:
+        if motion is not None:
+            placement, resized_fg, present = motion.place(fg_rgba, time)
+            if not present and resized_fg.getbbox() is None:
+                return base_arr.copy()
+        else:
+            placement = scaled_plan
+            resized_fg = fg_rgba.resize((placement.width, placement.height), Image.Resampling.LANCZOS)
+            present = True
+        px, py, sw, sh = placement.x, placement.y, placement.width, placement.height
         fg_arr = np.asarray(resized_fg)
         alpha = fg_arr[..., 3]
         rgb = fg_arr[..., :3]
@@ -1363,24 +1558,32 @@ def export_video_with_enclosure(
             sub_span_w = max(18, round(subject_w * 0.52))
             sub_bot_y = py + round(bottom_y)
         else:
-            sub_cx = scaled_plan.shadow_cx
-            sub_span_w = scaled_plan.shadow_rx
+            sub_cx = placement.shadow_cx
+            sub_span_w = placement.shadow_rx
             sub_bot_y = py + sh
 
         elev_frac = max(0.0, min(0.45, (back_bot - sub_bot_y) / float(max(1, back_bot - by0))))
+        if motion is not None and motion.grounded:
+            sub_cx = placement.shadow_cx
+            sub_span_w = placement.shadow_rx
+            elev_frac = 0.0
         dyn_plan = PlacementPlan(
-            x=scaled_plan.x,
-            y=scaled_plan.y,
-            width=scaled_plan.width,
-            height=scaled_plan.height,
+            x=px,
+            y=py,
+            width=sw,
+            height=sh,
             shadow_cx=sub_cx,
-            shadow_cy=scaled_plan.shadow_cy,
-            shadow_rx=int(round(max(scaled_plan.shadow_rx * 0.65, sub_span_w) * (1.0 + 0.30 * elev_frac))),
-            shadow_ry=max(4, int(round(scaled_plan.shadow_ry * (1.0 + 0.35 * elev_frac)))),
+            shadow_cy=placement.shadow_cy,
+            shadow_rx=int(round(max(placement.shadow_rx * 0.65, sub_span_w) * (1.0 + 0.30 * elev_frac))),
+            shadow_ry=max(4, int(round(placement.shadow_ry * (1.0 + 0.35 * elev_frac)))),
         )
 
         # Render dynamic per-frame chamber floor contact shadow directly onto clean base_arr
         eff_sh_strength = max(0.38 if settings.shadow_strength > 0 else 0.0, float(settings.shadow_strength))
+        if not present:
+            eff_sh_strength = 0.0
+        if motion is not None and motion.grounded and eff_sh_strength > 0:
+            eff_sh_strength = max(0.72, eff_sh_strength)
         frame_arr = _apply_floor_shadow(
             base_arr,
             plan=dyn_plan,
@@ -1392,6 +1595,10 @@ def export_video_with_enclosure(
 
         # Soft mirror reflection on the 3D chamber floor beneath the animated 3D subject
         refl_strength = max(0.45 if bg_cfg.uniform_box else 0.72, eff_sh_strength) * (1.0 - 0.35 * elev_frac)
+        if not present:
+            refl_strength = 0.0
+        elif motion is not None and not motion.grounded:
+            refl_strength *= 0.22
         frame_arr = _apply_floor_reflection(
             frame_arr,
             resized_cutout=resized_fg,
@@ -1443,18 +1650,27 @@ def export_video_with_enclosure(
         return frame_arr
 
     base_back_luma = float(base_arr[by0:back_bot, bx0:bx1].mean()) / 255.0 if back_bot > by0 and bx1 > bx0 else 0.5
-    rep_composite_arr = _composite_single(rep_cutout)
+    rep_composite_arr = _composite_single(rep_cutout, rep_time if replace_black else 0)
     rep_final_img = Image.fromarray(rep_composite_arr, mode="RGB")
-    rep_resized_cutout = rep_cutout.convert("RGBA").resize((sw, sh), Image.Resampling.LANCZOS)
+    if motion is not None:
+        scaled_plan, rep_resized_cutout, _ = motion.place(rep_cutout, rep_time)
+    else:
+        rep_resized_cutout = rep_cutout.convert("RGBA").resize((sw, sh), Image.Resampling.LANCZOS)
 
     def _frames() -> Iterator[np.ndarray]:
+        if replace_black:
+            for frame_index, cutout in enumerate(
+                _stream_black_cutouts(video_bytes, subject_size, spec.fps, spec.total_frames, bg_rgb)
+            ):
+                yield _composite_single(cutout, frame_index / max(1, spec.total_frames - 1))
+            return
         for v_idx in range(spec.total_frames):
             k_idx = min(n_frames - 1, int(round((v_idx / float(max(1, spec.total_frames))) * n_frames)))
             yield _composite_single(keyed_frames[k_idx])
 
     def _encode_progress(stage: str, pct: int) -> None:
         if progress_cb:
-            if preserve_effects and stage == "complete":
+            if (preserve_effects or replace_black) and stage == "complete":
                 stage = "mp4_ready"
             progress_cb(stage, 35 + int(pct * (0.55 if preserve_effects else 0.65)))
 
@@ -1462,7 +1678,7 @@ def export_video_with_enclosure(
         spec=spec,
         frame_generator=_frames,
         progress_cb=_encode_progress,
-        rgb_to_bt709=preserve_effects,
+        rgb_to_bt709=preserve_effects or replace_black,
     )
     if preserve_effects:
         if progress_cb:
@@ -1475,6 +1691,10 @@ def export_video_with_enclosure(
                 if bg_cfg.video_lossless_export else None
             ),
         )
+        if progress_cb:
+            progress_cb("complete", 100)
+    elif replace_black:
+        encoded = _restore_mp4_soundtrack(encoded, video_bytes)
         if progress_cb:
             progress_cb("complete", 100)
     return rep_final_img, scaled_plan, rep_resized_cutout, resolved_palette, encoded, None
