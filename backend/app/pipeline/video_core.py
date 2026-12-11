@@ -258,8 +258,9 @@ def composite_subpixel_premul_sprite(
     cy: float,
     scale: float = 1.0,
     angle_deg: float = 0.0,
+    yaw_deg: float = 0.0,
 ) -> np.ndarray:
-    """Single-pass sub-pixel affine transform + premultiplied composite directly into canvas_rgb_f32 [0..255].
+    """Project the premultiplied sprite into the canvas at a subpixel position.
 
     Modifies only the tight bounding ROI around the sprite; never rounds center position to int.
     """
@@ -272,6 +273,10 @@ def composite_subpixel_premul_sprite(
     rad = math.radians(abs(angle_deg))
     rot_w = out_w * math.cos(rad) + out_h * math.sin(rad)
     rot_h = out_w * math.sin(rad) + out_h * math.cos(rad)
+    yaw = math.radians(yaw_deg)
+    perspective_pad = 1.0 / (1.0 - abs(math.sin(yaw)) / 3.0)
+    rot_w *= perspective_pad
+    rot_h *= perspective_pad
 
     rx0 = max(0, int(math.floor(cx - rot_w * 0.5)) - 2)
     ry0 = max(0, int(math.floor(cy - rot_h * 0.5)) - 2)
@@ -297,14 +302,18 @@ def composite_subpixel_premul_sprite(
     mat = np.array([[a, b, tx], [-b, a, ty]], dtype=np.float32)
 
     interp = cv2.INTER_AREA if (abs(angle_deg) < 1e-4 and eff_scale <= 0.75) else cv2.INTER_CUBIC
-    warped = cv2.warpAffine(
-        sprite_2x_premul_rgba,
-        mat,
-        (roi_w, roi_h),
-        flags=interp,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0.0, 0.0, 0.0, 0.0),
-    )
+    if abs(yaw) > 1e-5:
+        corners = np.array([[0, 0], [sw2 - 1, 0], [sw2 - 1, sh2 - 1], [0, sh2 - 1]], dtype=np.float32)
+        centered = corners - np.array([src_cx, src_cy], dtype=np.float32)
+        focal = 1.5 * sw2
+        depth_scale = focal / (focal - centered[:, 0] * math.sin(yaw))
+        centered[:, 0] *= math.cos(yaw)
+        projected = (centered * depth_scale[:, None]) @ mat[:, :2].T
+        projected += (dst_cx, dst_cy)
+        transform = cv2.getPerspectiveTransform(corners, projected.astype(np.float32))
+        warped = cv2.warpPerspective(sprite_2x_premul_rgba, transform, (roi_w, roi_h), flags=cv2.INTER_CUBIC)
+    else:
+        warped = cv2.warpAffine(sprite_2x_premul_rgba, mat, (roi_w, roi_h), flags=interp)
 
     alpha = np.clip(warped[..., 3:4], 0.0, 1.0)
     premul_rgb = np.minimum(np.clip(warped[..., :3], 0.0, 1.0) * 255.0, alpha * 255.0)

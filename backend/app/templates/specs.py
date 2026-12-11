@@ -59,6 +59,22 @@ FRAME_PALETTES: dict[str, FramePalette] = {
         inner_reveal=(26, 18, 12),
         grain_strength=0.09,
     ),
+    "natural_wood": FramePalette(
+        highlight=(231, 199, 151),
+        mid=(203, 158, 106),
+        shadow=(148, 101, 60),
+        bevel_edge=(246, 220, 179),
+        inner_reveal=(53, 39, 26),
+        grain_strength=0.07,
+    ),
+    "black_walnut": FramePalette(
+        highlight=(109, 77, 60),
+        mid=(72, 49, 38),
+        shadow=(38, 26, 23),
+        bevel_edge=(132, 96, 77),
+        inner_reveal=(20, 15, 13),
+        grain_strength=0.08,
+    ),
 }
 
 

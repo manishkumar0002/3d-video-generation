@@ -1,5 +1,7 @@
 """S3-compatible object storage backend for production deployments."""
 
+from contextlib import closing
+
 import boto3
 from botocore.exceptions import ClientError
 
@@ -39,7 +41,8 @@ class S3StorageBackend(StorageBackend):
     def get_bytes(self, key: str) -> bytes:
         clean_key = key.lstrip("/")
         response = self.client.get_object(Bucket=self.bucket, Key=clean_key)
-        return response["Body"].read()
+        with closing(response["Body"]) as body:
+            return body.read()
 
     def exists(self, key: str) -> bool:
         clean_key = key.lstrip("/")

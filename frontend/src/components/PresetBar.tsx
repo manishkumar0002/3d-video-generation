@@ -11,10 +11,36 @@ export interface DisplayShowcasePreset {
   frameColor: RenderSettings["frame_color"];
   productScale: number;
   shadowStrength: number;
+  renderPatch?: Partial<Pick<RenderSettings, "mode" | "aspect_ratio" | "output_size" | "color_grade_strength">>;
   bgPatch: Partial<BackgroundConfig>;
 }
 
 export const SHOWCASE_DISPLAY_PRESETS: DisplayShowcasePreset[] = [
+  {
+    id: "spatial_portrait",
+    label: "32-inch Spatial Display",
+    subtitle: "Portrait · Photos and videos",
+    frameColor: "natural_wood",
+    productScale: 0.76,
+    shadowStrength: 0.52,
+    renderPatch: { mode: "hybrid", aspect_ratio: "9:16", output_size: "1080p", color_grade_strength: 0 },
+    bgPatch: {
+      image_display_profile: "spatial_portrait",
+      mode: "manual",
+      display_mount: "recessed",
+      video_treatment: "original",
+      video_depth: 0.55,
+      video_frameless: false,
+      uniform_box: false,
+      inner_box: false,
+      manual_bg_color_1: "#F6F8FA",
+      manual_bg_color_2: "#E3E8EA",
+      custom_accent: "#A8B7BC",
+      effect_type: "none",
+      glow_intensity: 0.1,
+      rim_light_strength: 0.08,
+    },
+  },
   {
     id: "luxury_showcase",
     label: "Luxury Showcase",
@@ -198,7 +224,6 @@ export function PresetBar({
         })}
       </div>
 
-      {/* 4 Architectural Display Presets */}
       {onApplyShowcasePreset && (
         <div className="mt-3 border-t border-slate-800/80 pt-3">
           <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
@@ -208,11 +233,15 @@ export function PresetBar({
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {SHOWCASE_DISPLAY_PRESETS.map((dp) => {
               const bg = currentSettings.background_config;
-              const isActive =
+              const profile = bg?.image_display_profile ?? "standard";
+              const matchesFinish =
                 currentSettings.frame_color === dp.frameColor &&
                 (bg?.display_mount ?? "recessed") === dp.bgPatch.display_mount &&
                 (bg?.video_treatment ?? "original") === dp.bgPatch.video_treatment &&
                 Boolean(bg?.video_frameless) === Boolean(dp.bgPatch.video_frameless);
+              const isActive = dp.bgPatch.image_display_profile === "spatial_portrait"
+                ? profile === "spatial_portrait" && currentSettings.mode === "hybrid"
+                : profile === "standard" && matchesFinish;
               return (
                 <button
                   key={dp.id}

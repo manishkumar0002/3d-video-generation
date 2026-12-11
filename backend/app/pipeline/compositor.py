@@ -20,7 +20,6 @@ from app.schemas.palette import BackgroundConfig, PaletteSuggestion
 from app.templates.generator import (
     GeneratedTemplate,
     build_spaceframe_template_with_backdrop,
-    generate_template,
 )
 from app.templates.specs import hex_to_rgb
 
@@ -175,15 +174,21 @@ def _apply_floor_reflection(
     shadow_strength: float,
     back_bottom_y: int,
     outer_bottom_y: int,
+    contact_y: int | None = None,
 ) -> np.ndarray:
     """Render a subtle soft reflection of the product's base onto the niche floor."""
     if shadow_strength <= 0.05:
         return canvas_rgb
 
     floor_depth = max(1, outer_bottom_y - back_bottom_y)
-    refl_h = min(plan.height, max(16, int(round(floor_depth * 0.55))))
+    source_bottom = plan.height
+    if contact_y is not None:
+        source_bottom = max(0, min(plan.height, contact_y - plan.y))
+    refl_h = min(source_bottom, max(16, int(round(floor_depth * 0.55))))
+    if refl_h == 0:
+        return canvas_rgb
     # Take bottom slice of cutout and flip vertically
-    bottom_crop = resized_cutout.crop((0, max(0, plan.height - refl_h), plan.width, plan.height))
+    bottom_crop = resized_cutout.crop((0, source_bottom - refl_h, plan.width, source_bottom))
     flipped = bottom_crop.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
 
     arr = np.array(flipped, dtype=np.float32)
@@ -194,7 +199,7 @@ def _apply_floor_reflection(
     refl_alpha = (arr[..., 3] / 255.0) * fade * (0.14 * shadow_strength)
 
     # Paste onto floor centered under product
-    ry0 = max(back_bottom_y, plan.shadow_cy - refl_h // 5)
+    ry0 = contact_y if contact_y is not None else max(back_bottom_y, plan.shadow_cy - refl_h // 5)
     ry1 = min(outer_bottom_y - 2, ry0 + refl_h)
     rx0 = max(0, plan.x)
     rx1 = min(canvas_rgb.shape[1], plan.x + plan.width)
@@ -261,30 +266,22 @@ def composite_product_into_spaceframe(
     bg_cfg = getattr(settings, "background_config", None) or BackgroundConfig()
     eff_custom_bg = custom_bg_image if bg_cfg.custom_bg_mode == "image" else None
 
-    if resolved_palette is not None or eff_custom_bg is not None:
-        template = build_spaceframe_template_with_backdrop(
-            frame_color=settings.frame_color,
-            niche_wall_color=settings.niche_wall_color,
-            aspect_ratio=settings.aspect_ratio,
-            output_size=settings.output_size,
-            bg_color_1=resolved_palette.bg_color_1 if resolved_palette else None,
-            bg_color_2=resolved_palette.bg_color_2 if resolved_palette else None,
-            accent_color=resolved_palette.accent_color if resolved_palette else bg_cfg.custom_accent,
-            glow_intensity=bg_cfg.glow_intensity,
-            custom_bg_image=eff_custom_bg,
-            custom_bg_tint_strength=bg_cfg.custom_bg_tint_strength,
-            uniform_box=bg_cfg.uniform_box,
-            inner_box=bg_cfg.inner_box,
-        )
-    else:
-        template = generate_template(
-            frame_color=settings.frame_color,
-            niche_wall_color=settings.niche_wall_color,
-            aspect_ratio=settings.aspect_ratio,
-            output_size=settings.output_size,
-            uniform_box=bg_cfg.uniform_box,
-            inner_box=bg_cfg.inner_box,
-        )
+    template = build_spaceframe_template_with_backdrop(
+        frame_color=settings.frame_color,
+        niche_wall_color=settings.niche_wall_color,
+        aspect_ratio=settings.aspect_ratio,
+        output_size=settings.output_size,
+        bg_color_1=resolved_palette.bg_color_1 if resolved_palette else None,
+        bg_color_2=resolved_palette.bg_color_2 if resolved_palette else None,
+        accent_color=resolved_palette.accent_color if resolved_palette else bg_cfg.custom_accent,
+        glow_intensity=bg_cfg.glow_intensity,
+        custom_bg_image=eff_custom_bg,
+        custom_bg_tint_strength=bg_cfg.custom_bg_tint_strength,
+        uniform_box=bg_cfg.uniform_box,
+        inner_box=bg_cfg.inner_box,
+        spatial_display=bg_cfg.image_display_profile == "spatial_portrait",
+        product_lighting=True,
+    )
 
     geom = template.geometry
     effective_caption = caption if caption is not None else settings.caption
@@ -324,15 +321,6 @@ def composite_product_into_spaceframe(
         back_bottom_y=geom.back_box[3],
     )
     if not bg_cfg.uniform_box:
-        canvas_np = _apply_floor_reflection(
-            canvas_np,
-            resized_cutout=graded_cutout,
-            plan=plan,
-            shadow_strength=settings.shadow_strength,
-            back_bottom_y=geom.back_box[3],
-            outer_bottom_y=geom.outer_box[3],
-        )
-
         # Subtle accent rim light on outer product silhouette before exact alpha composite
         if resolved_palette is not None and bg_cfg.rim_light_strength > 0.0:
             canvas_np = apply_product_rim_light(

@@ -16,11 +16,11 @@ from app.templates.specs import get_canvas_size
 from app.services.job_service import (
     _parse_campaign_meta,
     build_job_zip_bytes,
-    create_batch_job,
     get_job_or_404,
     recalculate_job_status,
     serialize_job,
 )
+from app.services.job_submission import create_batch_job
 from app.storage.base import StorageBackend
 from app.workers.tasks import enqueue_job_items
 

@@ -13,12 +13,13 @@ build/
 node_modules/
 .next/
 out/
-frontend/.next/
-frontend/node_modules/
+*.tsbuildinfo
+coverage/
 
 # Environment & Local Data
 .env
-.env.local
+.env.*
+!.env.example
 data/
 *.db
 *.sqlite

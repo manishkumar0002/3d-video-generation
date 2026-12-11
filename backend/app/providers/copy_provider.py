@@ -133,7 +133,7 @@ class AnthropicCopyProvider(CopywritingProvider):
                     },
                 )
             if resp.status_code >= 400:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                raise RuntimeError(f"HTTP {resp.status_code}")
 
             data = resp.json()
             text_out = "".join(

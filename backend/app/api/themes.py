@@ -37,13 +37,13 @@ def post_theme(
 
 
 @router.post("/suggest", response_model=ThemeSuggestResponse)
-async def suggest_themes_for_product(
+def suggest_themes_for_product(
     file: Annotated[UploadFile, File(description="Product photo to analyze dominant color")],
     db: Session = Depends(get_db),
     app_settings: Settings = Depends(get_settings_dep),
 ) -> ThemeSuggestResponse:
     """Extract product dominant color via k-means and rank Campaign themes by hue similarity."""
-    raw = await file.read()
+    raw = file.file.read(app_settings.max_file_size_bytes + 1)
     validate_image_upload(
         data=raw,
         filename=file.filename,

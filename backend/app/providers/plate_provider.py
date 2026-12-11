@@ -63,7 +63,7 @@ def generate_or_get_cached_ai_plate(
         except httpx.HTTPError as exc:
             raise ProviderRequestError(f"OpenAI background plate request failed: {exc}") from exc
         if resp.status_code >= 400:
-            raise ProviderRequestError(f"OpenAI plate error ({resp.status_code}): {resp.text[:250]}")
+            raise ProviderRequestError(f"OpenAI plate error ({resp.status_code})")
         b64 = (resp.json().get("data") or [{}])[0].get("b64_json")
         if not b64:
             raise ProviderRequestError("OpenAI plate response did not contain image bytes.")
@@ -79,7 +79,7 @@ def generate_or_get_cached_ai_plate(
             with httpx.Client(timeout=90.0) as client:
                 resp = client.post(
                     url,
-                    params={"key": api_key},
+                    headers={"x-goog-api-key": api_key},
                     json={
                         "contents": [{"parts": [{"text": prompt}]}],
                         "generationConfig": {"responseModalities": ["IMAGE"]},
@@ -88,7 +88,7 @@ def generate_or_get_cached_ai_plate(
         except httpx.HTTPError as exc:
             raise ProviderRequestError(f"Gemini background plate request failed: {exc}") from exc
         if resp.status_code >= 400:
-            raise ProviderRequestError(f"Gemini plate error ({resp.status_code}): {resp.text[:250]}")
+            raise ProviderRequestError(f"Gemini plate error ({resp.status_code})")
         b64 = None
         for cand in resp.json().get("candidates") or []:
             for part in (cand.get("content") or {}).get("parts") or []:

@@ -151,6 +151,38 @@ def test_compositor_shadow_placement_and_pixel_identical_logo():
     assert np.array_equal(cut_arr[opaque, :3], reg_arr[opaque, :3])
 
 
+def test_spatial_portrait_keeps_the_product_sharp_inside_four_lit_walls():
+    from app.templates.generator import _spatial_portrait_geometry
+
+    cutout = Image.new("RGBA", (280, 400), (12, 91, 64, 255))
+    settings = RenderSettings(
+        frame_color="Natural Wood",
+        background_config={
+            "image_display_profile": "spatial_portrait",
+            "mode": "manual",
+            "manual_bg_color_1": "#F6F8FA",
+            "manual_bg_color_2": "#E3E8EA",
+        },
+    )
+    rendered, plan, resized, _ = composite_product_into_spaceframe(cutout, settings)
+    assert rendered.size == (1080, 1920)
+    geometry = _spatial_portrait_geometry(*rendered.size)
+    bx0, by0, bx1, by1 = geometry.back_box
+    assert bx0 < plan.x < plan.x + plan.width < bx1
+    assert by0 < plan.y < plan.y + plan.height < by1
+    region = rendered.crop((plan.x, plan.y, plan.x + plan.width, plan.y + plan.height))
+    assert np.array_equal(np.asarray(region), np.asarray(resized)[..., :3])
+    image = np.asarray(rendered)
+    ox0, oy0, ox1, oy1 = geometry.outer_box
+    walls = (
+        image[plan.shadow_cy - geometry.aperture_height // 2, ox0:bx0, 1],
+        image[plan.shadow_cy - geometry.aperture_height // 2, bx1:ox1, 1],
+        image[oy0:by0, geometry.width // 2, 1],
+        image[by1:oy1, geometry.width // 2, 1],
+    )
+    assert all(np.ptp(wall) > 20 for wall in walls)
+
+
 def test_ten_product_batch_visual_consistency():
     settings = RenderSettings(
         frame_color="gold",

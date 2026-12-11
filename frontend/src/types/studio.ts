@@ -1,6 +1,6 @@
 export type ProcessingMode = "hybrid" | "ai_premium" | "campaign" | "rotate360";
 export type AiProvider = "openai" | "gemini";
-export type FrameColor = "gold" | "black" | "silver" | "wood";
+export type FrameColor = "gold" | "black" | "silver" | "wood" | "natural_wood" | "black_walnut";
 export type AspectRatio = "9:16" | "16:9" | "1:1" | "4:5";
 export type OutputSize = "1080p" | "4K";
 
@@ -76,6 +76,7 @@ export interface BackgroundConfig {
   rim_light_strength: number;
   uniform_box?: boolean;
   inner_box?: boolean;
+  image_display_profile?: "standard" | "spatial_portrait";
   keep_video_background?: boolean;
   video_display_mode?: VideoDisplayMode;
   black_background_color?: string | null;
@@ -83,6 +84,7 @@ export interface BackgroundConfig {
   display_mount?: DisplayMount;
   video_treatment?: VideoTreatment;
   video_depth?: number;
+  video_box_style?: "immersive" | "suspended";
   video_frameless?: boolean;
   custom_bg_image_key?: string | null;
   custom_bg_mode?: "image" | "palette_only";

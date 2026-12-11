@@ -179,8 +179,8 @@ export async function createJob(
   return res.json();
 }
 
-export async function fetchJob(jobId: string): Promise<Job> {
-  const res = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { cache: "no-store" });
+export async function fetchJob(jobId: string, signal?: AbortSignal): Promise<Job> {
+  const res = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { cache: "no-store", signal });
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();
 }

@@ -121,7 +121,7 @@ def test_auto_strategy_always_matches_product_color_and_hybrid_360_api(client):
     assert pal_r.strategy == "monochrome_deep"
     assert rr > br
 
-    # Hybrid job with auto_rotate_360=True generates SpaceFrame PNG + 360 MP4/WebM/HTML viewer
+    # Saved auto-motion settings still produce an MP4 from the original photo.
     res = client.post(
         "/jobs",
         files=[("files", ("blue_bottle.png", blue_bytes, "image/png"))],
@@ -150,10 +150,10 @@ def test_auto_strategy_always_matches_product_color_and_hybrid_360_api(client):
     assert item["resolved_palette"]["strategy"] == "monochrome_deep"
     assert item["output_png_url"] is not None
     assert item["output_mp4_url"] is not None
-    assert item["viewer_url"] is not None
-    assert item["glb_url"] is not None
+    assert item["viewer_url"] is None
+    assert item["glb_url"] is None
 
-    # Default White Studio + Custom background image upload with 360 MP4 intact
+    # Custom backgrounds are also supported in photo motion.
     bg_img = Image.new("RGB", (300, 300), (24, 138, 92))
     bg_buf = io.BytesIO()
     bg_img.save(bg_buf, format="PNG")
@@ -782,13 +782,21 @@ def test_default_screen_playback_preserves_full_clip_and_audio(tmp_path, monkeyp
         check=True,
     )
     _, plan, _, _, result, _ = keyer.export_video_with_enclosure(
-        source.read_bytes(), RenderSettings(video_quality="preview"),
+        source.read_bytes(), RenderSettings(
+            video_quality="preview", background_config={"video_box_style": "suspended"},
+        ),
     )
     assert result.spec.fps == 5
     assert result.master_probe.duration_s == 33
     assert result.alpha_webm_bytes is None
     assert abs(plan.width / plan.height - 16 / 9) < 0.02
-    assert plan.width > result.spec.width * 0.88
+    assert plan.width > result.spec.width * 0.66
+    wall_x = round(result.spec.width * 0.055)
+    wall_y = round(result.spec.height * 0.055)
+    assert plan.x > wall_x
+    assert result.spec.width - plan.x - plan.width > wall_x
+    assert plan.y > wall_y
+    assert result.spec.height - plan.y - plan.height > wall_y
     output = tmp_path / "screen.mp4"
     output.write_bytes(result.master_bytes)
     first = decode_video_frame_rgb(output)
@@ -800,10 +808,19 @@ def test_default_screen_playback_preserves_full_clip_and_audio(tmp_path, monkeyp
     assert last[cy, cx, 2] > 230
     assert first[plan.y + 10, plan.x + 14].min() > 145
     assert last[plan.y + 10, plan.x + 14].min() > 145
-    assert first[plan.y + 10, plan.x - 4, 1] < 70
-    assert last[plan.y + 10, plan.x - 4, 1] < 70
-    assert first[plan.y - 45, cx, 0] > 160
-    assert last[plan.y - 45, cx, 2] > 160
+    assert first[plan.y + 10, plan.x - 4, 1] < 125
+    assert last[plan.y + 10, plan.x - 4, 1] < 125
+    gap_y = plan.y + plan.height
+    # The cast shadow darkens the rear wall just below the bright artwork.
+    assert first[gap_y + 8, cx, 0] + 20 < first[gap_y - 6, cx, 0]
+    # The mid-clip black shot must still show the four lighted wall faces.
+    walls = (
+        black[cy, wall_x:plan.x, 1],
+        black[cy, plan.x + plan.width:result.spec.width - wall_x, 1],
+        black[wall_y:plan.y, cx, 1],
+        black[plan.y + plan.height:result.spec.height - wall_y, cx, 1],
+    )
+    assert all(int(wall.max()) - int(wall.min()) > 18 for wall in walls)
     audio_codec = subprocess.check_output(
         ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
          "stream=codec_name", "-of", "csv=p=0", str(output)],
@@ -826,6 +843,135 @@ def test_screen_recess_lights_all_four_walls():
             assert all(edge.max() >= 35 for edge in edges)
         else:
             assert all(int(edge.max()) - int(edge.min()) >= 30 for edge in edges)
+
+
+def test_full_box_playback_keeps_a_wide_picture_across_color_changes(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from app.pipeline.video_core import decode_video_frame_rgb
+    from app.pipeline.video_keyer import export_video_with_enclosure
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    source = tmp_path / "color_changes.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=144x256:r=10:d=1",
+            "-f", "lavfi", "-i", "color=blue:s=144x256:r=10:d=1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[out]",
+            "-map", "[out]", "-c:v", "libx264", str(source),
+        ],
+        check=True,
+    )
+    _, plan, _, _, result, _ = export_video_with_enclosure(
+        source.read_bytes(), RenderSettings(video_quality="preview"),
+    )
+    assert plan.width > result.spec.width * 0.88
+    assert result.master_probe.nb_frames == 20
+    output = tmp_path / "full-box.mp4"
+    output.write_bytes(result.master_bytes)
+    for index, channel in ((0, 0), (19, 2)):
+        frame = decode_video_frame_rgb(output, index)[plan.y:plan.y + plan.height, plan.x:plan.x + plan.width]
+        h, w = frame.shape[:2]
+        assert frame[h // 2, w // 2, channel] > 220
+        luma = np.asarray(Image.fromarray(frame).convert("L"))
+        walls = (
+            luma[h // 2, :w // 8],
+            luma[h // 2, -w // 8:],
+            luma[:h // 6, w // 2],
+            luma[-h // 6:, w // 2],
+        )
+        assert all(np.ptp(wall) > 14 for wall in walls)
+
+
+def test_screen_recess_shades_a_pale_backdrop_behind_edge_artwork(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from app.pipeline.video_core import decode_video_frame_rgb
+    from app.pipeline.video_keyer import export_video_with_enclosure
+    from app.schemas.job import RenderSettings
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    source = tmp_path / "pale_ad.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0xffedac:s=144x256:r=10:d=1",
+            "-vf", "drawbox=x=0:y=112:w=30:h=32:c=magenta:t=fill",
+            "-c:v", "libx264", str(source),
+        ],
+        check=True,
+    )
+    settings = RenderSettings(aspect_ratio="9:16", video_quality="preview")
+    _, plan, _, _, result, _ = export_video_with_enclosure(source.read_bytes(), settings)
+    output = tmp_path / "recessed_ad.mp4"
+    output.write_bytes(result.master_bytes)
+    frame = decode_video_frame_rgb(output)
+    edge_x = plan.x + round(plan.width * 0.035)
+    center_x = plan.x + plan.width // 2
+    marker_y = plan.y + plan.height // 2
+    backdrop_y = plan.y + plan.height // 3
+    assert frame[marker_y, edge_x, 0] > 224
+    assert frame[marker_y, edge_x, 2] > 224
+    assert int(frame[backdrop_y, center_x, 1]) - int(frame[backdrop_y, edge_x, 1]) > 18
+
+    from app.templates.generator import _spatial_portrait_geometry
+
+    spatial_settings = RenderSettings(
+        frame_color="natural_wood",
+        video_quality="preview",
+        background_config={"image_display_profile": "spatial_portrait", "video_box_style": "suspended"},
+    )
+    _, spatial_plan, _, _, spatial_result, _ = export_video_with_enclosure(source.read_bytes(), spatial_settings)
+    geometry = _spatial_portrait_geometry(1080, 1920)
+    scale = spatial_result.spec.width / geometry.width
+    x0, y0, x1, y1 = geometry.back_box
+    assert spatial_plan.x >= round(x0 * scale) - 2
+    assert spatial_plan.y >= round(y0 * scale) - 2
+    assert spatial_plan.x + spatial_plan.width <= round(x1 * scale) + 2
+    assert spatial_plan.y + spatial_plan.height <= round(y1 * scale) + 2
+    assert spatial_result.master_probe.nb_frames == result.master_probe.nb_frames
+
+
+def test_recessed_screen_places_an_isolated_subject_in_front_of_the_floor(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from app.pipeline.video_core import decode_video_frame_rgb
+    from app.pipeline.video_keyer import export_video_with_enclosure
+    from app.schemas.job import RenderSettings
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+
+    source = tmp_path / "isolated.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=144x256:r=10:d=1",
+            "-vf", "drawbox=x=44:y=47:w=56:h=190:c=blue:t=fill",
+            "-c:v", "libx264", str(source),
+        ],
+        check=True,
+    )
+    settings = RenderSettings(aspect_ratio="9:16", video_quality="preview")
+    _, plan, _, _, result, _ = export_video_with_enclosure(source.read_bytes(), settings)
+    assert result.master_probe.nb_frames == 10
+    output = tmp_path / "recessed.mp4"
+    output.write_bytes(result.master_bytes)
+    frame = decode_video_frame_rgb(output)
+    center = frame[plan.shadow_cy - 18, plan.shadow_cx].astype(int)
+    assert center[2] - center[0] > 100
+    assert frame[plan.shadow_cy + 12, plan.shadow_cx].max() > 17
 
 
 def test_replace_black_uses_selected_color_and_keeps_dark_subject_details(tmp_path, monkeypatch):
@@ -914,6 +1060,11 @@ def test_subject_motion_anchors_tall_subjects_and_keeps_approach_inside_opening(
         assert 760 < contact_y < 920
         assert abs(plan.shadow_cy - contact_y) < 18
         assert plan.y >= opening[1]
+
+    nearing = [cutout((91, 26, 145, 224)), cutout((60, 22, 171, 232))]
+    walk = SubjectMotion.from_samples(nearing, opening, 760, 920, (240, 240), 0.72)
+    assert walk.grounded
+    assert walk.place(nearing[1], 1)[0].shadow_cy > walk.place(nearing[0], 0)[0].shadow_cy + 40
 
     approach = [cutout((90, 100, 150, 150)), cutout((55, 70, 190, 170)), cutout((0, 0, 239, 239))]
     floating = SubjectMotion.from_samples(approach, opening, 760, 920, (240, 240), 0.72)

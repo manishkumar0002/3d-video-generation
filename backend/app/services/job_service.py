@@ -7,41 +7,38 @@ import json
 import logging
 import threading
 import time
-import uuid
 import zipfile
 from collections import defaultdict
 from pathlib import Path
 
-from fastapi import HTTPException, UploadFile, status
+from fastapi import HTTPException, status
 from PIL import Image, ImageOps
-from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings, get_settings
-from app.core.security import validate_image_upload, validate_video_upload
-from app.db.models import Job, JobItem, Preset
+from app.db.models import Job, JobItem
 from app.pipeline.campaign import build_campaign_background_plate, render_campaign_creative
 from app.pipeline.campaign_video import export_campaign_mp4s_detailed
 from app.pipeline.compositor import composite_product_into_spaceframe, resolve_hybrid_palette
 from app.pipeline.cutout import extract_product_cutout
 from app.pipeline.mockup import render_lobby_mockup
 from app.pipeline.quality import compute_masked_ssim
-from app.pipeline.rotate_export import export_rotate360_bundle, generate_interactive_html_viewer
-from app.pipeline.video import export_floating_mp4_detailed, export_spaceframe_360_bundle
+from app.pipeline.rotate_export import export_rotate360_bundle
+from app.pipeline.video import export_floating_mp4_detailed
 from app.pipeline.video_core import EncodedVideoResult, VideoProbeResult
 from app.pipeline.video_keyer import choose_automatic_video_options, export_video_with_enclosure, is_video_asset
 from app.pipeline.videowall import render_bezel_overlay_preview, split_master_into_tiles
 from app.providers.base import ProviderNotConfiguredError, ProviderRequestError
 from app.providers.factory import get_ai_provider
 from app.providers.rotator import get_rotator_provider
-from app.schemas.campaign import CampaignConfig, CampaignItemTextOverride
+from app.schemas.campaign import CampaignConfig
 from app.schemas.job import JobItemResponse, JobResponse, RenderSettings, TileOutputInfo, VideoItemOptions
 from app.schemas.palette import PaletteSuggestion
 from app.schemas.rotate import RotateConfig
 from app.services.theme_service import get_theme_by_id
 from app.storage.base import StorageBackend
-from app.templates.generator import _compute_geometry, compute_video_geometry
+from app.templates.generator import _compute_geometry, _spatial_portrait_geometry, compute_video_geometry
 from app.templates.specs import hex_to_rgb
 
 logger = logging.getLogger(__name__)
@@ -227,250 +224,6 @@ def recalculate_job_status(db: Session, job_id: str) -> None:
     else:
         job.status = "failed"
     db.commit()
-
-
-async def create_batch_job(
-    db: Session,
-    storage: StorageBackend,
-    files: list[UploadFile],
-    settings_raw: str | None,
-    captions_raw: str | None,
-    app_settings: Settings,
-    mode_override: str | None = None,
-    campaign_config_raw: str | None = None,
-    campaign_overrides_raw: str | None = None,
-    rotate_config_raw: str | None = None,
-    custom_background: UploadFile | None = None,
-    video_options_raw: str | None = None,
-) -> tuple[Job, list[str]]:
-    """Validate uploaded images/videos, persist inputs, and create Job + JobItem rows."""
-    if not files:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Upload at least 1 file.")
-
-    try:
-        settings_dict = json.loads(settings_raw) if settings_raw else {}
-        if not isinstance(settings_dict, dict):
-            raise ValueError("settings must be a JSON object")
-        if mode_override:
-            settings_dict["mode"] = mode_override
-        if campaign_config_raw:
-            settings_dict["campaign_config"] = json.loads(campaign_config_raw)
-        if rotate_config_raw:
-            settings_dict["rotate_config"] = json.loads(rotate_config_raw)
-        render_settings = RenderSettings.model_validate(settings_dict)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Invalid render settings JSON: {exc}",
-        ) from exc
-
-    max_allowed = 72 if render_settings.mode == "rotate360" else app_settings.max_files_per_batch
-    if len(files) > max_allowed:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Maximum {max_allowed} files allowed per batch.",
-        )
-
-    # If preset_id is provided and explicit overrides weren't locked, load preset defaults if requested
-    if render_settings.preset_id:
-        preset = db.get(Preset, render_settings.preset_id)
-        if preset is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Referenced preset not found.")
-
-    per_item_captions: dict[str, str] = {}
-    if captions_raw:
-        try:
-            parsed = json.loads(captions_raw)
-            if isinstance(parsed, dict):
-                per_item_captions = {str(k): str(v).strip()[:80] for k, v in parsed.items() if str(v).strip()}
-        except json.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Invalid captions JSON: {exc}",
-            ) from exc
-
-    per_item_campaign: dict[str, CampaignItemTextOverride] = {}
-    if campaign_overrides_raw:
-        try:
-            parsed_ov = json.loads(campaign_overrides_raw)
-            if isinstance(parsed_ov, dict):
-                per_item_campaign = {
-                    str(k): CampaignItemTextOverride.model_validate(v)
-                    for k, v in parsed_ov.items()
-                    if isinstance(v, dict)
-                }
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Invalid campaign_overrides JSON: {exc}",
-            ) from exc
-
-    per_item_video: dict[int, VideoItemOptions] = {}
-    if video_options_raw:
-        try:
-            per_item_video = TypeAdapter(dict[int, VideoItemOptions]).validate_json(video_options_raw)
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Invalid video options: {exc.errors()[0]['msg']}",
-            ) from exc
-        for index in per_item_video:
-            if (
-                render_settings.mode not in ("hybrid", "ai_premium")
-                or not 0 <= index < len(files)
-                or not is_video_asset(files[index].filename, files[index].content_type)
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"Video options at upload index {index} require a Studio video.",
-                )
-
-    job_id = str(uuid.uuid4())
-    if custom_background is not None:
-        bg_raw = await custom_background.read()
-        if bg_raw:
-            safe_bg, bg_ext = validate_image_upload(
-                data=bg_raw,
-                filename=custom_background.filename,
-                content_type=custom_background.content_type,
-                max_size_bytes=app_settings.max_file_size_bytes,
-            )
-            bg_key = f"jobs/{job_id}/inputs/custom_bg_{safe_bg}"
-            bg_mime = "image/jpeg" if bg_ext == "jpg" else f"image/{bg_ext}"
-            storage.put_bytes(bg_key, bg_raw, content_type=bg_mime)
-            render_settings.background_config.custom_bg_image_key = bg_key
-
-    rotate_cfg = render_settings.rotate_config or RotateConfig()
-    is_turntable_sequence = render_settings.mode == "rotate360" and rotate_cfg.source == "turntable"
-
-    job = Job(
-        id=job_id,
-        status="queued",
-        settings_json=render_settings.model_dump_json(),
-        preset_id=render_settings.preset_id,
-        total_items=1 if is_turntable_sequence else len(files),
-        completed_items=0,
-        failed_items=0,
-    )
-    db.add(job)
-
-    item_ids: list[str] = []
-    if is_turntable_sequence:
-        input_keys: list[str] = []
-        first_safe = "turntable"
-        first_orig = files[0].filename or "turntable"
-        first_is_video = False
-
-        for idx, upload in enumerate(files):
-            raw_bytes = await upload.read()
-            fn_lower = (upload.filename or "").lower()
-            ct_lower = (upload.content_type or "").lower()
-            is_vid = fn_lower.endswith((".mp4", ".mov", ".webm")) or ct_lower.startswith("video/")
-            if len(files) == 1 and is_vid:
-                safe_name, ext = validate_video_upload(
-                    data=raw_bytes,
-                    filename=upload.filename,
-                    content_type=upload.content_type,
-                    max_size_bytes=app_settings.max_video_size_mb * 1024 * 1024,
-                )
-                mime = f"video/{'quicktime' if ext == 'mov' else ext}"
-                first_is_video = True
-            else:
-                safe_name, ext = validate_image_upload(
-                    data=raw_bytes,
-                    filename=upload.filename,
-                    content_type=upload.content_type,
-                    max_size_bytes=app_settings.max_file_size_bytes,
-                )
-                mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
-            if idx == 0:
-                first_safe = safe_name
-            key = f"jobs/{job_id}/inputs/{idx:03d}_{safe_name}"
-            storage.put_bytes(key, raw_bytes, content_type=mime)
-            input_keys.append(key)
-
-        if not first_is_video and len(input_keys) < 1:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Upload at least 1 photo or turntable video.",
-            )
-
-        item_id = str(uuid.uuid4())
-        item = JobItem(
-            id=item_id,
-            job_id=job_id,
-            position=0,
-            original_filename=first_orig,
-            sanitized_filename=first_safe,
-            status="pending",
-            progress=0,
-            attempts=0,
-            input_key=input_keys[0],
-            campaign_metadata_json=json.dumps({"rotate_input_keys": input_keys}),
-        )
-        db.add(item)
-        item_ids.append(item_id)
-    else:
-        for idx, upload in enumerate(files):
-            raw_bytes = await upload.read()
-            is_vid_upload = (
-                render_settings.mode in ("hybrid", "ai_premium")
-                and is_video_asset(upload.filename, upload.content_type)
-            )
-            if is_vid_upload:
-                safe_name, ext = validate_video_upload(
-                    data=raw_bytes,
-                    filename=upload.filename,
-                    content_type=upload.content_type,
-                    max_size_bytes=app_settings.max_video_size_mb * 1024 * 1024,
-                )
-                mime = f"video/{'quicktime' if ext == 'mov' else ext}"
-            else:
-                safe_name, ext = validate_image_upload(
-                    data=raw_bytes,
-                    filename=upload.filename,
-                    content_type=upload.content_type,
-                    max_size_bytes=app_settings.max_file_size_bytes,
-                )
-                mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
-            item_id = str(uuid.uuid4())
-            input_key = f"jobs/{job_id}/inputs/{item_id}_{safe_name}"
-            storage.put_bytes(input_key, raw_bytes, content_type=mime)
-
-            item_caption = per_item_captions.get(str(idx)) or per_item_captions.get(upload.filename or "") or None
-            ov = per_item_campaign.get(str(idx)) or per_item_campaign.get(upload.filename or "")
-            meta_init: dict = {}
-            if is_vid_upload:
-                meta_init["is_video_input"] = True
-                if idx in per_item_video:
-                    meta_init["video_options"] = per_item_video[idx].model_dump()
-            if ov:
-                meta_init.update(
-                    {
-                        "headline": ov.headline,
-                        "subtext": ov.subtext,
-                        "cta_tag": ov.cta_tag,
-                    }
-                )
-            initial_meta = json.dumps(meta_init) if meta_init else None
-            item = JobItem(
-                id=item_id,
-                job_id=job_id,
-                position=idx,
-                original_filename=upload.filename or safe_name,
-                sanitized_filename=safe_name,
-                caption=item_caption,
-                status="pending",
-                progress=0,
-                attempts=0,
-                input_key=input_key,
-                campaign_metadata_json=initial_meta,
-            )
-            db.add(item)
-            item_ids.append(item_id)
-
-    db.commit()
-    return get_job_or_404(db, job_id), item_ids
 
 
 def get_job_or_404(db: Session, job_id: str) -> Job:
@@ -669,12 +422,11 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
             ssim_score = round(compute_masked_ssim(rep_cutout_resized, region), 4)
             logo_warning = False
 
-            enc_geom = (
-                compute_video_geometry(rep_final_rgb.width, rep_final_rgb.height)
-                if enclosure_img is not None
-                else _compute_geometry(rep_final_rgb.width, rep_final_rgb.height)
-            )
             vid_bg_cfg = render_settings.background_config
+            geometry = _spatial_portrait_geometry if vid_bg_cfg.image_display_profile == "spatial_portrait" else (
+                compute_video_geometry if enclosure_img is not None else _compute_geometry
+            )
+            enc_geom = geometry(rep_final_rgb.width, rep_final_rgb.height)
             vid_meta: dict = {
                 "is_video_input": True,
                 "video_quality_meta": _serialize_video_meta(
@@ -719,7 +471,6 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
         else:
             input_bytes = storage.get_bytes(item.input_key)
 
-            # 1. Background removal + reflection suppression + 1-2px edge cleanup
             cutout_rgba = extract_product_cutout(
                 image_bytes=input_bytes,
                 model_name=cfg.rembg_model,
@@ -847,7 +598,6 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
                     }
                 )
             else:
-                # 2. Product-aware Hybrid SpaceFrame composition (respecting brand vs per-product batch palette mode)
                 brand_palette: PaletteSuggestion | None = None
                 if (
                     render_settings.background_config.batch_palette_mode == "brand"
@@ -926,62 +676,13 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
                 else:
                     meta_payload = {}
 
-                if render_settings.auto_rotate_360:
-                    rot_out = get_rotator_provider("single_3d").build_rotation_frames(
-                        input_blobs=[(input_bytes, item.sanitized_filename)],
-                        direction="cw",
-                        app_settings=cfg,
-                        storage=storage,
-                    )
-                    cap_col = hex_to_rgb(resolved_palette.text_color) if resolved_palette else (42, 45, 52)
-                    mp4_bytes, webm_bytes, ss_png, ss_json = export_spaceframe_360_bundle(
-                        rotation_frames=rot_out.cutout_frames,
-                        settings=render_settings,
-                        plan=plan,
-                        caption=effective_caption,
-                        bg_color_1=resolved_palette.bg_color_1 if resolved_palette else None,
-                        bg_color_2=resolved_palette.bg_color_2 if resolved_palette else None,
-                        accent_color=resolved_palette.accent_color if resolved_palette else None,
-                        caption_color=cap_col,
-                        custom_bg_image=custom_bg_img,
-                    )
-                    mp4_key = f"jobs/{job.id}/outputs/{item.id}_{stem}_spaceframe_360.mp4"
-                    storage.put_bytes(mp4_key, mp4_bytes, content_type="video/mp4")
-                    item.output_mp4_key = mp4_key
-
-                    if webm_bytes:
-                        wk = f"jobs/{job.id}/outputs/{item.id}_{stem}_spaceframe_360.webm"
-                        storage.put_bytes(wk, webm_bytes, content_type="video/webm")
-                        meta_payload["webm_key"] = wk
-                    if ss_png and ss_json:
-                        spk = f"jobs/{job.id}/outputs/{item.id}_{stem}_spritesheet.png"
-                        sjk = f"jobs/{job.id}/outputs/{item.id}_{stem}_spritesheet.json"
-                        storage.put_bytes(spk, ss_png, content_type="image/png")
-                        storage.put_bytes(sjk, ss_json, content_type="application/json")
-                        meta_payload["spritesheet_png_key"] = spk
-                        meta_payload["spritesheet_json_key"] = sjk
-                        vh = generate_interactive_html_viewer(
-                            ss_png,
-                            json.loads(ss_json.decode("utf-8")),
-                            manual_drag=True,
-                            auto_rotate=True,
-                            direction="cw",
-                        )
-                        vhk = f"jobs/{job.id}/outputs/{item.id}_{stem}_viewer.html"
-                        storage.put_bytes(vhk, vh, content_type="text/html")
-                        meta_payload["viewer_html_key"] = vhk
-                    if rot_out.glb_bytes:
-                        gk = f"jobs/{job.id}/outputs/{item.id}_{stem}_model.glb"
-                        storage.put_bytes(gk, rot_out.glb_bytes, content_type="model/gltf-binary")
-                        meta_payload["glb_key"] = gk
-                    if rot_out.warning_message:
-                        meta_payload["rotate_warning"] = rot_out.warning_message
-                elif render_settings.export_mp4:
+                if render_settings.export_mp4 or render_settings.auto_rotate_360:
                     cap_col = hex_to_rgb(resolved_palette.text_color) if resolved_palette else (42, 45, 52)
                     enc_float = export_floating_mp4_detailed(
-                        cutout_rgba=resized_cutout,
+                        cutout_rgba=cutout_rgba,
                         settings=render_settings,
                         plan=plan,
+                        duration_seconds=8.0 if render_settings.auto_rotate_360 else 10.0,
                         caption=effective_caption,
                         bg_color_1=resolved_palette.bg_color_1 if resolved_palette else None,
                         bg_color_2=resolved_palette.bg_color_2 if resolved_palette else None,
@@ -1011,17 +712,19 @@ def process_job_item(db: Session, storage: StorageBackend, item_id: str, app_set
         db.commit()
 
     except (ProviderNotConfiguredError, ProviderRequestError, ValueError, RuntimeError) as exc:
+        db.rollback()
         logger.exception("Processing failed for job=%s item=%s: %s", job.id, item.id, exc)
         item.status = "failed"
         item.progress = 0
         item.error_message = str(exc)
         item.processing_ms = int(round((time.perf_counter() - started) * 1000))
         db.commit()
-    except Exception as exc:
-        logger.exception("Unexpected error processing job=%s item=%s: %s", job.id, item.id, exc)
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error processing job=%s item=%s", job.id, item.id)
         item.status = "failed"
         item.progress = 0
-        item.error_message = f"Unexpected processing error: {exc}"
+        item.error_message = "Unexpected processing error. See the server logs for details."
         item.processing_ms = int(round((time.perf_counter() - started) * 1000))
         db.commit()
     finally:
@@ -1039,14 +742,10 @@ def build_job_zip_bytes(db: Session, storage: StorageBackend, job_id: str) -> by
         )
 
     buf = io.BytesIO()
-    used_names: set[str] = set()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for idx, item in enumerate(completed_items, start=1):
             stem = Path(item.sanitized_filename).stem
             base_name = f"{idx:02d}_{stem}_spaceframe"
-            if base_name in used_names:
-                base_name = f"{base_name}_{item.id[:6]}"
-            used_names.add(base_name)
 
             if item.output_png_key and storage.exists(item.output_png_key):
                 zf.writestr(f"{base_name}.png", storage.get_bytes(item.output_png_key))

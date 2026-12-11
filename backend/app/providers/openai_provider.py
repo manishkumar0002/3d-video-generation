@@ -79,7 +79,7 @@ class OpenAIImageEditProvider(ImageEditProvider):
             raise ProviderRequestError(f"OpenAI request failed: {exc}") from exc
 
         if response.status_code >= 400:
-            raise ProviderRequestError(f"OpenAI API error ({response.status_code}): {response.text[:300]}")
+            raise ProviderRequestError(f"OpenAI API error ({response.status_code})")
 
         payload = response.json()
         data_list = payload.get("data") or []

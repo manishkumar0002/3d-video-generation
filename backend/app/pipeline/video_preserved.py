@@ -59,14 +59,27 @@ def _screen_source_info(
     return fps, duration, display_aspect
 
 
-def _screen_recess_shade(width: int, height: int, depth: float) -> Image.Image:
+def _screen_recess_shade(
+    width: int, height: int, depth: float,
+    rear: tuple[int, int, int, int] | None = None,
+    *,
+    template_lit: bool = False,
+) -> Image.Image:
     """Light the chamber with paired highlights and shadows along its edges."""
     x = np.linspace(0, 1, width, dtype=np.float32)
     y = np.linspace(0, 1, height, dtype=np.float32)[:, None]
     inset = 0.55 + 0.55 * depth
-    sides = np.minimum(x / 0.105, (1 - x) / 0.125) / inset
-    ceiling = y / (0.145 * inset)
-    floor = (1 - y) / (0.163 * inset)
+    if rear is None:
+        left_depth, right_depth, top_depth, floor_depth = (
+            0.105 * inset, 0.125 * inset, 0.145 * inset, 0.163 * inset,
+        )
+    else:
+        left, top, right, bottom = rear
+        left_depth, right_depth = left / width, (width - right) / width
+        top_depth, floor_depth = top / height, (height - bottom) / height
+    sides = np.minimum(x / left_depth, (1 - x) / right_depth)
+    ceiling = y / top_depth
+    floor = (1 - y) / floor_depth
     vertical = np.minimum(ceiling, floor)
     distance = np.minimum(sides, vertical)
     side_shade = np.where(x < 0.5, 0.25, 0.36)
@@ -93,6 +106,12 @@ def _screen_recess_shade(width: int, height: int, depth: float) -> Image.Image:
     blur = max(0.6, min(width, height) * 0.0018)
     shadow = cv2.GaussianBlur(np.clip(shade - floor_bounce, 0, 1) * strength, (0, 0), sigmaX=blur)
     highlight = (0.23 * bevel + 0.14 * front_rim + 0.14 * diagonal + 0.025 * wall) * strength
+    if template_lit:
+        # The template already has creases. Light its actual faces with broad
+        # gradients and a floor wash instead of tracing another bright rectangle.
+        highlight = strength * (
+            0.049 * wall + 0.035 * front_rim + 0.20 * floor_bounce / 0.075
+        )
     highlight = cv2.GaussianBlur(highlight, (0, 0), sigmaX=blur)
 
     # Composite light over shadow in one RGBA layer. Light lifts dark artwork
@@ -106,6 +125,83 @@ def _screen_recess_shade(width: int, height: int, depth: float) -> Image.Image:
     return Image.fromarray(rgba)
 
 
+def _consistent_screen_backdrop(samples: list[np.ndarray]) -> str | None:
+    """Find a studio backdrop that's visible at both sides throughout the clip."""
+    edges = []
+    for frame in samples:
+        height, width = frame.shape[:2]
+        left, right = max(1, round(width * 0.05)), min(width - 1, round(width * 0.95))
+        rows = slice(round(height * 0.07), max(1, round(height * 0.72)))
+        edges.append(np.stack((frame[rows, left], frame[rows, right])))
+    if not edges or not all(edge.size for edge in edges):
+        return None
+    colors = np.array([np.median(edge.reshape(-1, 3), axis=0) for edge in edges])
+    color = np.median(colors, axis=0)
+    if color.max() < 45:
+        return None
+    for edge, frame in zip(edges, samples):
+        matches = np.max(np.abs(edge - color), axis=-1) <= 24
+        # The studio color must extend inward. Letterbox bars and a colored
+        # border around busy artwork don't establish a backdrop.
+        small = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+        interior = np.max(np.abs(small[6:-6, 6:-6] - color), axis=-1) <= 24
+        if matches.mean() < 0.53 or interior.mean() < 0.22:
+            return None
+    return "0x{:02x}{:02x}{:02x}".format(*np.rint(color).astype(int))
+
+
+def _light_suspended_picture(
+    shade: Image.Image,
+    picture: tuple[int, int, int, int],
+    rear_bottom: int,
+    depth: float,
+    shadow_strength: float,
+) -> Image.Image:
+    """Cast a soft shadow behind the picture and another on the floor."""
+    width, height = shade.size
+    x, y, w, h = picture
+    short_side = min(width, height)
+    blur = max(2, short_side * (0.018 + 0.01 * depth))
+    dx = round(short_side * (0.013 + 0.016 * depth))
+    dy = round(short_side * (0.019 + 0.018 * depth))
+    cast = np.zeros((height, width), dtype=np.float32)
+    cv2.rectangle(cast, (x + dx, y + dy), (x + w + dx, y + h + dy), 1.0, cv2.FILLED)
+    cast = cv2.GaussianBlur(cast, (0, 0), blur)
+    cast *= min(0.65, shadow_strength * (0.72 + 0.48 * depth))
+
+    floor_height = height - rear_bottom
+    floor_shadow = np.zeros((height, width), dtype=np.float32)
+    cv2.ellipse(
+        floor_shadow, (x + w // 2 + dx, rear_bottom + round(floor_height * 0.46)),
+        (max(1, round(w * 0.39)), max(1, round(floor_height * 0.19))),
+        0, 0, 360, min(0.54, shadow_strength), cv2.FILLED,
+    )
+    floor_shadow = cv2.GaussianBlur(floor_shadow, (0, 0), max(2, floor_height * 0.11))
+    floor_shadow[:rear_bottom] = 0
+    darkness = 1 - (1 - cast) * (1 - floor_shadow)
+    layer = Image.new("RGBA", shade.size)
+    layer.putalpha(Image.fromarray(np.rint(darkness * 255).astype(np.uint8)))
+    return Image.alpha_composite(shade, layer)
+
+
+def _immersion_filters(stream: str, width: int, height: int) -> list[str]:
+    """Keep the recess visible while backing off its shading near artwork detail."""
+    mask_w, mask_h = max(4, width // 4), max(4, height // 4)
+    blur = max(2.0, min(mask_w, mask_h) * 0.05)
+    return [
+        f"[{stream}]split=3[clean][light_src][mask_src]",
+        "[light_src][2:v]overlay=0:0[shaded]",
+        f"[mask_src]scale={mask_w}:{mask_h}:flags=area,format=yuv444p,split[detail][smooth_src]",
+        f"[smooth_src]gblur=sigma={blur:.2f}[smooth]",
+        "[detail][smooth]blend=all_mode=difference,"
+        "extractplanes=y+u+v[detail_y][detail_u][detail_v]",
+        "[detail_u][detail_v]blend=all_mode=lighten[detail_color]",
+        "[detail_y][detail_color]blend=all_mode=lighten,lut=y='clip(255-5*val,96,255)',"
+        f"scale={width}:{height}:flags=bilinear[light_mask]",
+        "[clean][shaded][light_mask]maskedmerge=planes=1[finished_screen]",
+    ]
+
+
 def export_preserved_video(
     source: Path,
     sample: np.ndarray,
@@ -115,6 +211,8 @@ def export_preserved_video(
     caption: str | None,
     custom_bg_image: Image.Image | None,
     progress_cb: Callable[[str, int], None] | None,
+    *,
+    background_samples: list[np.ndarray] | None = None,
 ) -> tuple[Image.Image, PlacementPlan, Image.Image, PaletteSuggestion | None, EncodedVideoResult, None]:
     """Run one native scale/overlay/encode pass while preserving the entire shot and audio."""
     ffmpeg = shutil.which("ffmpeg")
@@ -125,7 +223,12 @@ def export_preserved_video(
     cfg = get_settings()
     bg = settings.background_config
     screen_playback = bg.video_display_mode == "screen_playback"
-    light_chamber = screen_playback and bg.display_mount == "recessed" and bg.video_depth > 0 and not bg.uniform_box
+    spatial_display = bg.image_display_profile == "spatial_portrait"
+    light_chamber = screen_playback and bg.display_mount == "recessed" and bg.video_depth > 0
+    suspended_picture = light_chamber and bg.video_box_style == "suspended"
+    backdrop = (
+        _consistent_screen_backdrop(background_samples or []) if light_chamber and not suspended_picture else None
+    )
     src_h, src_w = sample.shape[:2]
     source_aspect = src_w / src_h
     target_duration = max(1.0, min(30.0, duration_s))
@@ -163,6 +266,7 @@ def export_preserved_video(
         uniform_box=bg.uniform_box,
         inner_box=bg.inner_box,
         geometry_override=compute_video_geometry(base_w, base_h),
+        spatial_display=spatial_display,
     )
     sx, sy = spec.width / base_w, spec.height / base_h
     bx0, by0, bx1, by1 = template.geometry.back_box
@@ -186,12 +290,19 @@ def export_preserved_video(
             caption_color=hex_to_rgb(palette.text_color) if palette else (235, 235, 235),
         )
         plate = Image.fromarray(np.clip(np.rint(caption_canvas), 0, 255).astype(np.uint8))
-    # Keep source edges in view, including intentional close-ups at the frame boundary.
+    # The immersive recess shares the playback surface. The suspended picture
+    # needs its own clear space in front of the rear plane.
     screen_w, screen_h = x1 - x0, y1 - y0 - reserve
-    # A small safety margin puts edge graphics behind the front lip. The projected
-    # rear wall and side planes extend further inward than this margin.
-    lip = max(2, round(min(screen_w, screen_h) * 0.013 / 2) * 2) if light_chamber else 0
-    opening_w, opening_h = screen_w - 2 * lip, screen_h - 2 * lip
+    wall_fraction = 0.046 + 0.072 * bg.video_depth if suspended_picture else 0.013
+    pad_x = max(2, round(screen_w * wall_fraction / 2) * 2) if light_chamber else 0
+    pad_y = max(2, round(screen_h * wall_fraction / 2) * 2) if light_chamber else 0
+    pad_top = pad_bottom = pad_y
+    if spatial_display and suspended_picture:
+        geom = template.geometry
+        pad_x = round((geom.back_box[0] - geom.outer_box[0]) * sx / 2) * 2
+        pad_top = round((geom.back_box[1] - geom.outer_box[1]) * sy / 2) * 2
+        pad_bottom = round((geom.outer_box[3] - geom.back_box[3]) * sy / 2) * 2
+    opening_w, opening_h = screen_w - 2 * pad_x, screen_h - pad_top - pad_bottom
     size_factor = 1.0 if screen_playback else 0.72 + 0.27 * (settings.product_scale - 0.35) / 0.65
     if not screen_playback and bg.display_mount == "floating":
         size_factor *= 0.88
@@ -204,8 +315,18 @@ def export_preserved_video(
     else:
         panel_w = max(2, int(fitted_height * source_aspect) // 2 * 2)
         panel_h = max(2, int(fitted_height) // 2 * 2)
-    offset_x = lip + (opening_w - panel_w) // 4 * 2
-    offset_y = lip + (opening_h - panel_h) // 4 * 2
+    offset_x = pad_x + (opening_w - panel_w) // 4 * 2
+    offset_y = pad_top + (opening_h - panel_h) // 4 * 2
+    rear = (offset_x, offset_y, offset_x + panel_w, offset_y + panel_h)
+    if suspended_picture:
+        # Keep the rear seams fixed while the artwork floats above the floor
+        # in front of the back wall. Aspect ratio and the entire shot survive.
+        picture_scale = 0.93 - 0.08 * bg.video_depth
+        art_w = max(2, round(panel_w * picture_scale / 2) * 2)
+        art_h = max(2, round(panel_h * picture_scale / 2) * 2)
+        offset_x += (panel_w - art_w) // 4 * 2
+        offset_y += (panel_h - art_h) // 6 * 2
+        panel_w, panel_h = art_w, art_h
     px, py = x0 // 2 * 2 + offset_x, (y0 + reserve) // 2 * 2 + offset_y
     plan = PlacementPlan(px, py, panel_w, panel_h, px + panel_w // 2, y1, 0, 0)
     plate_path, output = source.with_name("plate.png"), source.with_name("preserved.mp4")
@@ -215,7 +336,7 @@ def export_preserved_video(
         f"[1:v:0]fps={spec.fps},tpad=stop_mode=clone:stop_duration=1[frames]",
     ]
     has_bars = screen_playback and (panel_w, panel_h) != (screen_w, screen_h)
-    narrow_bars = has_bars and not light_chamber and panel_w >= 0.94 * screen_w and panel_h >= 0.94 * screen_h
+    narrow_bars = has_bars and panel_w >= 0.94 * screen_w and panel_h >= 0.94 * screen_h
     if has_bars and not narrow_bars:
         filters.append("[frames]split[picture_src][surround_src]")
     picture_source = "picture_src" if has_bars and not narrow_bars else "frames"
@@ -238,18 +359,58 @@ def export_preserved_video(
             "[surround_src]scale=2:2:flags=area:in_color_matrix=auto:out_color_matrix=bt709:out_range=tv,"
             "format=yuv444p,scale=16:16:flags=neighbor,boxblur=5:2,"
             f"scale={screen_w}:{screen_h}:flags=bilinear,setsar=1,format=yuv420p[surround]",
-            f"[surround][picture]overlay={offset_x}:{offset_y}:shortest=1[filled_screen]",
         ])
+        if not suspended_picture:
+            filters.append(f"[surround][picture]overlay={offset_x}:{offset_y}:shortest=1[filled_screen]")
     if has_bars:
         screen_stream = "filled_screen"
         overlay_x, overlay_y = x0, y0 + reserve
     image_inputs = []
     if light_chamber:
         shade_path = source.with_name("recess.png")
-        _screen_recess_shade(screen_w, screen_h, bg.video_depth).save(shade_path, compress_level=1)
+        shade = _screen_recess_shade(
+            screen_w, screen_h,
+            bg.video_depth * (0.62 if backdrop else 1.0),
+            rear=rear if suspended_picture else None,
+        )
         image_inputs = ["-i", str(shade_path)]
-        filters.append(f"[{screen_stream}][2:v]overlay=0:0[shaded_screen]")
-        screen_stream = "shaded_screen"
+        if suspended_picture:
+            shade = _light_suspended_picture(
+                shade, (offset_x, offset_y, panel_w, panel_h), rear[3],
+                bg.video_depth, settings.shadow_strength,
+            )
+            filters.append("[surround][2:v]overlay=0:0[shaded_screen]")
+            floor_height = screen_h - rear[3]
+            reflection_y = rear[3] + round(floor_height * 0.20 / 2) * 2
+            reflection_h = max(2, round(floor_height * 0.60 / 2) * 2)
+            strip_h = min(panel_h, reflection_h * 2)
+            fade_y = np.linspace(1, 0, reflection_h, dtype=np.float32)[:, None] ** 2
+            fade_x = np.sin(np.linspace(0, np.pi, panel_w, dtype=np.float32)).clip(0, 1) ** 0.65
+            opacity = 0.24 * np.clip(bg.video_depth * 1.7, 0, 1)
+            mask_path = source.with_name("reflection.png")
+            Image.fromarray(np.rint(255 * opacity * fade_y * fade_x).astype(np.uint8)).save(mask_path)
+            image_inputs.extend(["-i", str(mask_path)])
+            filters.extend([
+                "[picture]split[art][reflected_src]",
+                f"[reflected_src]crop={panel_w}:{strip_h}:0:{panel_h - strip_h},"
+                f"vflip,scale={panel_w}:{reflection_h},gblur=sigma={max(2, reflection_h / 7):.2f}[soft_reflection]",
+                "[3:v]format=gray[reflection_alpha]",
+                "[soft_reflection][reflection_alpha]alphamerge[reflection]",
+                f"[shaded_screen][reflection]overlay={offset_x}:{reflection_y}[room]",
+                f"[room][art]overlay={offset_x}:{offset_y}:shortest=1[finished_screen]",
+            ])
+        elif backdrop:
+            filters.extend([
+                f"[{screen_stream}]split[lighting_src][art_src]",
+                "[lighting_src][2:v]overlay=0:0[shaded_screen]",
+                f"[art_src]crop={panel_w}:{panel_h}:{offset_x}:{offset_y},"
+                f"format=rgba,colorkey={backdrop}:0.04:0.10[protected_art]",
+                f"[shaded_screen][protected_art]overlay={offset_x}:{offset_y}:shortest=1[finished_screen]",
+            ])
+        else:
+            filters.extend(_immersion_filters(screen_stream, screen_w, screen_h))
+        shade.save(shade_path, compress_level=1)
+        screen_stream = "finished_screen"
     filters.append(f"[plate][{screen_stream}]overlay={overlay_x}:{overlay_y}:shortest=1[out]")
     command = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-loop", "1",

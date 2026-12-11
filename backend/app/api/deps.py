@@ -1,6 +1,6 @@
 """Shared FastAPI dependencies (database, storage, rate limiter)."""
 
-from fastapi import Depends, Request
+from fastapi import Request
 
 from app.core.config import Settings, get_settings
 from app.core.security import SlidingWindowRateLimiter, get_client_ip

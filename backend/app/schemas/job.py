@@ -22,7 +22,7 @@ class RenderSettings(BaseModel):
 
     mode: Literal["hybrid", "ai_premium", "campaign", "rotate360"] = "hybrid"
     ai_provider: Literal["openai", "gemini"] = "openai"
-    frame_color: Literal["gold", "black", "silver", "wood"] = "gold"
+    frame_color: Literal["gold", "black", "silver", "wood", "natural_wood", "black_walnut"] = "gold"
     niche_wall_color: str = Field(default="#F4F5F7", description="Hex color for inner niche walls.")
     aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] = "9:16"
     output_size: Literal["1080p", "4K"] = "1080p"

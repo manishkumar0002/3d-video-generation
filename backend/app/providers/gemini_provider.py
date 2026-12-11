@@ -75,12 +75,12 @@ class GeminiImageEditProvider(ImageEditProvider):
 
         try:
             with httpx.Client(timeout=self.timeout_s) as client:
-                response = client.post(url, params={"key": self.api_key}, json=body)
+                response = client.post(url, headers={"x-goog-api-key": self.api_key}, json=body)
         except httpx.HTTPError as exc:
             raise ProviderRequestError(f"Gemini request failed: {exc}") from exc
 
         if response.status_code >= 400:
-            raise ProviderRequestError(f"Gemini API error ({response.status_code}): {response.text[:300]}")
+            raise ProviderRequestError(f"Gemini API error ({response.status_code})")
 
         payload = response.json()
         candidates = payload.get("candidates") or []

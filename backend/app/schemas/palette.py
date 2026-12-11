@@ -76,6 +76,7 @@ class BackgroundConfig(BaseModel):
     rim_light_strength: float = Field(default=0.35, ge=0.0, le=1.0)
     uniform_box: bool = False
     inner_box: bool = False
+    image_display_profile: Literal["standard", "spatial_portrait"] = "standard"
     keep_video_background: bool = False
     video_display_mode: VideoDisplayMode = "screen_playback"
     black_background_color: str | None = None
@@ -83,6 +84,7 @@ class BackgroundConfig(BaseModel):
     display_mount: DisplayMount = "recessed"
     video_treatment: VideoTreatment = "original"
     video_depth: float = Field(default=0.45, ge=0.0, le=1.0)
+    video_box_style: Literal["immersive", "suspended"] = "immersive"
     video_frameless: bool = False
     custom_bg_image_key: str | None = None
     custom_bg_mode: Literal["image", "palette_only"] = "image"

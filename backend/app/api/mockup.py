@@ -21,7 +21,7 @@ router = APIRouter(prefix="/mockup", tags=["mockup"])
 
 
 @router.post("")
-async def generate_mockup_preview(
+def generate_mockup_preview(
     _: None = Depends(enforce_rate_limit),
     file: Annotated[UploadFile | None, File(description="Optional master creative PNG/JPG/WEBP")] = None,
     job_id: Annotated[str | None, Form()] = None,
@@ -36,7 +36,7 @@ async def generate_mockup_preview(
 ) -> Response:
     """Render a lobby/mall perspective-warped preview PNG from an uploaded image or rendered JobItem."""
     if file is not None:
-        raw = await file.read()
+        raw = file.file.read(app_settings.max_file_size_bytes + 1)
         validate_image_upload(
             data=raw,
             filename=file.filename,

@@ -88,6 +88,34 @@ def test_upload_validation_rejects_bad_files(client: TestClient):
     assert res_empty.status_code == 400
 
 
+def test_rejected_batch_removes_previously_written_uploads(client, temp_workspace):
+    image = make_synthetic_product_png()
+    response = client.post(
+        "/jobs",
+        files=[
+            ("custom_background", ("background.png", image, "image/png")),
+            ("files", ("first.png", image, "image/png")),
+            ("files", ("invalid.png", b"not-an-image", "image/png")),
+        ],
+    )
+    assert response.status_code == 415
+    assert not any(path.is_file() for path in temp_workspace["storage"].root.rglob("*"))
+
+
+def test_job_ignores_client_supplied_storage_key(client):
+    response = client.post(
+        "/jobs",
+        files=[("files", ("product.png", make_synthetic_product_png(), "image/png"))],
+        data={"settings": json.dumps({
+            "export_mp4": False,
+            "background_config": {"custom_bg_image_key": "internal/existing.png"},
+        })},
+    )
+    assert response.status_code == 201
+    assert response.json()["settings"]["background_config"]["custom_bg_image_key"] is None
+    assert _poll_until_done(client, response.json()["id"])["status"] == "completed"
+
+
 def test_mixed_videos_use_upload_position_and_individual_box_colors(client, tmp_path):
     import shutil
     import subprocess
@@ -287,6 +315,7 @@ def test_rate_limiter_enforces_429(client: TestClient):
         r3 = client.post(
             "/presets",
             json={"name": "RateTest 2", "settings": {"frame_color": "gold"}},
+            headers={"X-Forwarded-For": "192.0.2.10"},
         )
         assert r3.status_code == 429
     finally:

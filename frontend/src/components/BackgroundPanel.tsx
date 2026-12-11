@@ -206,7 +206,7 @@ export function BackgroundPanel({
           </div>
           {videoMode === "screen_playback" && (
             <p className="mt-1 text-[9px] text-emerald-300/90">
-              Plays the full video inside the screen, including its original background and soundtrack.
+              Plays the full video with its soundtrack. Recessed playback adds depth to the box around the footage.
             </p>
           )}
           {videoMode === "replace_black" && (
@@ -283,6 +283,23 @@ export function BackgroundPanel({
             })}
           </div>
         </div>
+
+        {(config.display_mount ?? "recessed") === "recessed" &&
+          (videoOptionsPerUpload || videoMode === "screen_playback") && (
+            <label className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+              Recessed video style
+              <select
+                value={config.video_box_style ?? "immersive"}
+                onChange={(event) => patch({
+                  video_box_style: event.target.value === "suspended" ? "suspended" : "immersive",
+                })}
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+              >
+                <option value="immersive">Full Box</option>
+                <option value="suspended">Suspended Picture</option>
+              </select>
+            </label>
+          )}
 
         <div className="grid grid-cols-12 items-center gap-2">
           <div className="col-span-8">

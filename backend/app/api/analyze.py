@@ -17,7 +17,7 @@ router = APIRouter(prefix="/analyze", tags=["analyze"])
 
 
 @router.post("/color", response_model=ColorAnalyzeResponse)
-async def analyze_product_color(
+def analyze_product_color(
     file: Annotated[UploadFile, File(description="Product photo or background image (JPG/PNG/WEBP)")],
     category: Annotated[str, Form()] = "general",
     custom_accent: Annotated[str | None, Form()] = None,
@@ -27,7 +27,7 @@ async def analyze_product_color(
     app_settings: Settings = Depends(get_settings_dep),
 ) -> ColorAnalyzeResponse:
     """Extract LAB k-means colors from a product cutout (or full image when is_background=True)."""
-    raw = await file.read()
+    raw = file.file.read(app_settings.max_file_size_bytes + 1)
     validate_image_upload(
         data=raw,
         filename=file.filename,

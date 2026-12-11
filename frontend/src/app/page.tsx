@@ -39,7 +39,7 @@ const DEFAULT_SETTINGS: RenderSettings = {
   export_mp4: true,
   video_quality: "standard",
   video_compatibility_mode: false,
-  auto_rotate_360: true,
+  auto_rotate_360: false,
   preset_id: null,
   background_config: {
     mode: "auto",
@@ -92,7 +92,7 @@ export default function SpaceFrameStudioPage() {
             niche_wall_color: "#DCE0E6",
             shadow_strength: 0.45,
             background_config: DEFAULT_SETTINGS.background_config,
-            auto_rotate_360: true,
+            auto_rotate_360: false,
             export_mp4: true,
             preset_id: list[0].id,
           });
@@ -105,18 +105,32 @@ export default function SpaceFrameStudioPage() {
       .catch((err) => console.warn("Could not load themes:", err));
   }, []);
 
+  const activeJobId = activeJob?.id;
+  const activeJobStatus = activeJob?.status;
+
   useEffect(() => {
-    if (!activeJob) return;
-    if (activeJob.status !== "queued" && activeJob.status !== "processing") return;
+    if (!activeJobId || (activeJobStatus !== "queued" && activeJobStatus !== "processing")) return;
 
-    const timer = setInterval(() => {
-      fetchJob(activeJob.id)
-        .then((updated) => setActiveJob(updated))
-        .catch((err) => console.warn("Polling error:", err));
-    }, 1000);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const updated = await fetchJob(activeJobId, controller.signal);
+        if (!controller.signal.aborted) {
+          setActiveJob((current) => current?.id === updated.id ? updated : current);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) console.warn("Could not refresh job status:", error);
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 1000);
+    };
+    timer = setTimeout(refresh, 1000);
 
-    return () => clearInterval(timer);
-  }, [activeJob?.id, activeJob?.status]);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [activeJobId, activeJobStatus]);
 
   function handleAddFiles(newFiles: QueuedLocalFile[]) {
     setFiles((prev) => [...prev, ...newFiles]);
@@ -275,12 +289,14 @@ export default function SpaceFrameStudioPage() {
                   settings.background_config ?? DEFAULT_SETTINGS.background_config!;
                 setSettings({
                   ...settings,
+                  ...dp.renderPatch,
                   frame_color: dp.frameColor,
                   product_scale: dp.productScale,
                   shadow_strength: dp.shadowStrength,
                   preset_id: null,
                   background_config: {
                     ...prevBg,
+                    image_display_profile: "standard",
                     ...dp.bgPatch,
                     video_display_mode: prevBg.video_display_mode ?? (prevBg.keep_video_background ? "ambient_cover" : "screen_playback"),
                     keep_video_background: prevBg.keep_video_background,
@@ -294,6 +310,8 @@ export default function SpaceFrameStudioPage() {
                 const keepShades = bg.uniform_box === false;
                 setSettings({
                   ...preset.settings,
+                  export_mp4: preset.settings.export_mp4 || Boolean(preset.settings.auto_rotate_360),
+                  auto_rotate_360: false,
                   shadow_strength: keepShades ? preset.settings.shadow_strength : 0.45,
                   background_config: {
                     ...bg,

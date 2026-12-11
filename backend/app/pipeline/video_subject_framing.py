@@ -35,6 +35,7 @@ class SubjectMotion:
     fill: float
     reference_extent: float
     grounded: bool
+    depth_track: np.ndarray
 
     @classmethod
     def from_samples(
@@ -61,10 +62,15 @@ class SubjectMotion:
         extents = np.max(sizes / (x1 - x0, y1 - y0), axis=1)
         tall = sizes[:, 1] > 1.20 * sizes[:, 0]
         floorward = (track[:, 3] > 0.89) & (sizes[:, 1] > 0.65 * source_size[1])
+        widths = sizes[:, 0] / (x1 - x0)
+        far, near = np.percentile(widths, (10, 90))
+        depth_track = np.full(len(track), 0.54)
+        if near - far >= max(0.025, far * 0.12):
+            depth_track = 0.27 + 0.51 * np.clip((widths - far) / (near - far), 0, 1)
         return cls(
             np.array(times), track, opening, floor_start, floor_end, source_size,
             0.90 + 0.08 * (product_scale - 0.35) / 0.65,
-            float(np.percentile(extents, 85)), bool(np.mean(tall & floorward) >= 0.70),
+            float(np.percentile(extents, 85)), bool(np.mean(tall & floorward) >= 0.70), depth_track,
         )
 
     def place(self, cutout: Image.Image, time: float) -> tuple[PlacementPlan, Image.Image, bool]:
@@ -80,7 +86,10 @@ class SubjectMotion:
 
         # Compress extreme changes in distance, while preserving the subject's approach.
         zoom = self.fill / self.reference_extent * (self.reference_extent / extent) ** 0.68
-        floor_y = round(self.floor_start + (self.floor_end - self.floor_start) * 0.54)
+        # Keep a clear approach across the floor as the subject grows. A fixed
+        # contact point makes an approaching animal look like it walks in place.
+        floor_progress = np.interp(time, self.times, self.depth_track) if self.grounded else 0.54
+        floor_y = round(self.floor_start + (self.floor_end - self.floor_start) * floor_progress)
         available_h = floor_y - y0 if self.grounded else height
         zoom = min(zoom, width / actual_w, available_h / actual_h)
 

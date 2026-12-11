@@ -5,10 +5,10 @@
 ```mermaid
 flowchart TB
     User["User Browser (Next.js + Tailwind)"]
-    API["FastAPI API Gateway\n(Validation, Rate Limit, Auth-free MVP)"]
-    DB[("SQLAlchemy DB\nSQLite (MVP) / PostgreSQL (Prod)")]
+    API["FastAPI API\n(Validation and rate limits)"]
+    DB[("SQLAlchemy DB\nSQLite / PostgreSQL")]
     Storage[("StorageBackend\nLocal Disk / S3")]
-    Queue["Task Dispatch\nCelery + Redis (Prod) / BackgroundTasks (MVP)"]
+    Queue["Task Dispatch\nCelery + Redis / local worker pool"]
     Worker["Image Processing Worker"]
 
     subgraph Pipeline["Deterministic Hybrid & AI Pipeline"]
@@ -41,7 +41,7 @@ flowchart TB
 ## 2. Clean Layer Boundaries
 
 - `app/api/`: HTTP routers (`jobs`, `presets`), multipart validation, response serialization, rate limiting.
-- `app/services/`: Business orchestration (`job_service`, `preset_service`), batch ZIP creation, retry logic.
+- `app/services/`: Upload validation and persistence (`job_submission`), render orchestration and ZIP export (`job_service`), presets, and themes.
 - `app/workers/`: Async queue abstraction (`celery_app`, `tasks`) supporting Celery+Redis and in-process fallback.
 - `app/pipeline/`: Pure image/video processing modules (`cutout`, `compositor`, `video`, `quality`) decoupled from HTTP/DB.
 - `app/templates/`: Procedural 3D shadow-box niche renderer (`specs`, `generator`) with in-memory template caching.
@@ -52,11 +52,11 @@ flowchart TB
 ## 3. API Specification
 
 ### `POST /jobs`
-Creates a batch rendering job from 1 to 50 uploaded images and shared render settings.
+Creates a rendering job from uploaded media and shared render settings. Hybrid and AI Premium accept photos and videos. Campaign accepts images. Rotate360 accepts a photo sequence, a turntable video, or a single image for Quick 3D.
 
 - **Content-Type**: `multipart/form-data`
 - **Form Fields**:
-  - `files`: 1..50 image files (`image/jpeg`, `image/png`, `image/webp`, max 15 MB each)
+  - `files`: JPG, PNG, WebP, MP4, MOV, or WebM where supported by the selected mode. Default limits are 50 files per batch, 15 MB per image, and 150 MB per video. Turntable sequences can contain up to 72 images.
   - `settings`: JSON string matching `RenderSettings`:
     ```json
     {
@@ -85,9 +85,6 @@ Re-queues all failed items (or a specific `item_id` query param) in the batch.
 
 ### `POST /analyze/color`
 Extracts LAB-space `k=5` color profile (`dominant_color`, `secondary_color`, `average_luminance`, `saturation`, `is_neutral`) and returns 4 CIEDE2000-verified (`>= 25`) & WCAG-verified (`>= 4.5:1`) palette suggestions.
-
-### `POST /jobs` (`mode=hybrid|ai_premium|campaign|rotate360`)
-Creates a batch rendering job (or 360° Turntable / Quick 3D Beta job with `rotate_config`) and dispatches background processing.
 
 ### `GET /jobs/{job_id}/download`
 Downloads rendered outputs:

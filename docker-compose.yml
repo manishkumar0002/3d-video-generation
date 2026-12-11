@@ -1,9 +1,41 @@
+x-application: &application
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  env_file:
+    - path: .env.example
+    - path: .env
+      required: false
+  environment:
+    APP_ENV: production
+    DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-spaceframe}:${POSTGRES_PASSWORD:-spaceframe}@postgres:5432/${POSTGRES_DB:-spaceframe}
+    CELERY_ENABLED: "true"
+    REDIS_URL: redis://redis:6379/0
+    CELERY_BROKER_URL: redis://redis:6379/0
+    CELERY_RESULT_BACKEND: redis://redis:6379/0
+    STORAGE_BACKEND: local
+    LOCAL_STORAGE_PATH: /app/data/storage
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    THEMES_DIR: /app/themes
+  volumes:
+    - spaceframe_storage:/app/data
+    - rembg_models:/root/.u2net
+    - ./themes:/app/themes:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
 services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -18,7 +50,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-spaceframe}
       POSTGRES_DB: ${POSTGRES_DB:-spaceframe}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -28,67 +60,13 @@ services:
       retries: 10
 
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    restart: unless-stopped
+    <<: *application
     ports:
       - "8000:8000"
-    env_file:
-      - .env.example
-    environment:
-      APP_ENV: production
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-spaceframe}:${POSTGRES_PASSWORD:-spaceframe}@postgres:5432/${POSTGRES_DB:-spaceframe}
-      CELERY_ENABLED: "true"
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      STORAGE_BACKEND: local
-      LOCAL_STORAGE_PATH: /app/data/storage
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      THEMES_DIR: /app/themes
-    volumes:
-      - spaceframe_storage:/app/data
-      - rembg_models:/root/.u2net
-      - ./themes:/app/themes:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
 
   worker:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    restart: unless-stopped
+    <<: *application
     command: celery -A app.workers.celery_app:celery_app worker --loglevel=info --concurrency=2
-    env_file:
-      - .env.example
-    environment:
-      APP_ENV: production
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-spaceframe}:${POSTGRES_PASSWORD:-spaceframe}@postgres:5432/${POSTGRES_DB:-spaceframe}
-      CELERY_ENABLED: "true"
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      STORAGE_BACKEND: local
-      LOCAL_STORAGE_PATH: /app/data/storage
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      THEMES_DIR: /app/themes
-    volumes:
-      - spaceframe_storage:/app/data
-      - rembg_models:/root/.u2net
-      - ./themes:/app/themes:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
 
   frontend:
     build:

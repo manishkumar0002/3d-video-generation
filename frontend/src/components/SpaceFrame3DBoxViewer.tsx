@@ -73,7 +73,7 @@ const FINISH_STYLES: Record<FrameColor, FrameFinishStyle> = {
     textHex: "#cbd5e1",
   },
   wood: {
-    label: "Walnut Wood",
+    label: "Teak Wood",
     bezelGradient: "linear-gradient(135deg, #8e5f3c 0%, #52321b 50%, #9b6a44 100%)",
     sideGradient:
       "linear-gradient(180deg, #4b2d18 0%, #855736 18%, #5b371e 50%, #7d5030 84%, #3d2311 100%)",
@@ -84,6 +84,30 @@ const FINISH_STYLES: Record<FrameColor, FrameFinishStyle> = {
     accentHex: "#d39e72",
     miterHex: "rgba(28, 14, 5, 0.62)",
     textHex: "#ebd0b8",
+  },
+  natural_wood: {
+    label: "Natural Wood",
+    bezelGradient: "linear-gradient(135deg, #e7c797, #cb9e6a 50%, #f6dcb3)",
+    sideGradient: "linear-gradient(180deg, #94653c, #cb9e6a 48%, #94653c)",
+    topGradient: "linear-gradient(90deg, #cb9e6a, #e7c797, #cb9e6a)",
+    bottomGradient: "linear-gradient(90deg, #795332, #a47448, #795332)",
+    backBorder: "#a47448",
+    backBody: "linear-gradient(155deg, #302419, #18110c)",
+    accentHex: "#e7c797",
+    miterHex: "rgba(62, 39, 20, 0.55)",
+    textHex: "#f6dcb3",
+  },
+  black_walnut: {
+    label: "Black Walnut",
+    bezelGradient: "linear-gradient(135deg, #6d4d3c, #483126 50%, #84604d)",
+    sideGradient: "linear-gradient(180deg, #261a17, #6d4d3c 48%, #261a17)",
+    topGradient: "linear-gradient(90deg, #483126, #6d4d3c, #483126)",
+    bottomGradient: "linear-gradient(90deg, #261a17, #483126, #261a17)",
+    backBorder: "#483126",
+    backBody: "linear-gradient(155deg, #241914, #120d0b)",
+    accentHex: "#84604d",
+    miterHex: "rgba(22, 12, 8, 0.68)",
+    textHex: "#e2bd9f",
   },
 };
 

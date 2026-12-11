@@ -104,7 +104,9 @@ const FRAME_OPTIONS: { id: FrameColor; label: string; swatch: string }[] = [
   { id: "gold", label: "Brushed Gold", swatch: "from-amber-200 via-amber-500 to-amber-800" },
   { id: "black", label: "Matte Black", swatch: "from-zinc-600 via-zinc-800 to-zinc-950" },
   { id: "silver", label: "Brushed Silver", swatch: "from-slate-100 via-slate-400 to-slate-600" },
-  { id: "wood", label: "Warm Wood", swatch: "from-amber-700 via-amber-800 to-amber-950" },
+  { id: "wood", label: "Teak Wood", swatch: "from-amber-700 via-amber-800 to-amber-950" },
+  { id: "natural_wood", label: "Natural Wood", swatch: "from-[#e7c797] via-[#cb9e6a] to-[#94653c]" },
+  { id: "black_walnut", label: "Black Walnut", swatch: "from-[#6d4d3c] via-[#483126] to-[#261a17]" },
 ];
 
 const ASPECT_OPTIONS: { value: AspectRatio; label: string }[] = [
@@ -133,6 +135,8 @@ export function SettingsPanel({
     black: "#1C1C1E",
     silver: "#B4BCC8",
     wood: "#8A5632",
+    natural_wood: "#CB9E6A",
+    black_walnut: "#483126",
   };
 
   const activeBg = settings.background_config || DEFAULT_BACKGROUND;
@@ -504,45 +508,22 @@ export function SettingsPanel({
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center justify-between rounded-lg border border-cyan-500/35 bg-cyan-500/10 p-2.5">
-            <span className="flex items-center gap-2 text-xs text-cyan-100">
-              <RotateCw className="h-4 w-4 text-cyan-400" />
-              <span>
-                Auto-Rotate 360° After Render
-                <span className="block text-[10px] text-cyan-200/75">
-                  Renders product-colored SpaceFrame + 360° spin loop
-                </span>
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              checked={Boolean(settings.auto_rotate_360)}
-              onChange={(e) =>
-                patch({
-                  auto_rotate_360: e.target.checked,
-                  export_mp4: e.target.checked ? true : settings.export_mp4,
-                })
-              }
-              className="h-4 w-4 rounded border-slate-600 accent-cyan-400"
-            />
-          </label>
-
           <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
             <span className="flex items-center gap-2 text-xs text-slate-200">
               <Film className="h-4 w-4 text-amber-400" />
               <span>
-                Export 10s Seamless MP4 Loop
+                Export MP4
                 <span className="block text-[10px] text-slate-400">
                   {settings.mode === "campaign"
                     ? "Master + per-tile H.264 signage videos"
-                    : "For Android digital signage displays"}
+                    : "Photo motion with the original product view"}
                 </span>
               </span>
             </span>
             <input
               type="checkbox"
               checked={settings.export_mp4}
-              onChange={(e) => patch({ export_mp4: e.target.checked })}
+              onChange={(e) => patch({ export_mp4: e.target.checked, auto_rotate_360: false })}
               className="h-4 w-4 rounded border-slate-600 accent-amber-400"
             />
           </label>

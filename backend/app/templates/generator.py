@@ -116,6 +116,55 @@ def _compute_geometry(width: int, height: int) -> NicheGeometry:
     )
 
 
+def _spatial_portrait_geometry(width: int, height: int) -> NicheGeometry:
+    """Project a 32-inch portrait cabinet and its recessed back into pixels."""
+    border = round(min(width, height) * (24 / 437.7))
+    reveal = max(2, round(border * 0.13))
+    outer = (border, border, width - border, height - border)
+    ox0, oy0, ox1, oy1 = outer
+    side = round((ox1 - ox0) * 0.112)
+    ceiling = round((oy1 - oy0) * 0.132)
+    floor = round((oy1 - oy0) * 0.105)
+    back = (ox0 + side, oy0 + ceiling, ox1 - side, oy1 - floor)
+    return NicheGeometry(
+        width, height, border - reveal, reveal, outer, back,
+        (width // 2, oy0 + ceiling // 2), oy1 - round(floor * 0.52),
+    )
+
+
+def _light_product_chamber(image: np.ndarray, geom: NicheGeometry) -> np.ndarray:
+    """Add soft rear creases and broad wall lighting before the product is composited."""
+    ox0, oy0, ox1, oy1 = geom.outer_box
+    bx0, by0, bx1, by1 = geom.back_box
+    x = np.arange(ox0, ox1, dtype=np.float32)[None, :]
+    y = np.arange(oy0, oy1, dtype=np.float32)[:, None]
+    side = np.minimum((x - ox0) / (bx0 - ox0), (ox1 - 1 - x) / (ox1 - bx1))
+    top = (y - oy0) / (by0 - oy0)
+    floor = (oy1 - 1 - y) / (oy1 - by1)
+    vertical = np.minimum(top, floor)
+    depth = np.minimum(side, vertical)
+    wall = np.clip(1 - depth, 0, 1)
+    crease = np.exp(-((depth - 1) / 0.10) ** 2)
+    join = np.exp(-((side - vertical) / 0.11) ** 2) * wall
+    side_falloff = np.where(side < vertical, np.where(x < geom.width / 2, 0.12, 0.18), 0.06)
+    shade = 1 - 0.21 * crease - 0.12 * join - side_falloff * wall
+    glow = (0.035 * np.exp(-((top - 0.42) / 0.27) ** 2)
+            + 0.045 * np.exp(-((floor - 0.42) / 0.32) ** 2)) * (vertical <= side)
+    out = image.copy()
+    region = out[oy0:oy1, ox0:ox1]
+    back = image[by0:by1:8, bx0:bx1:8].mean(axis=(0, 1))
+    dark_wall_gain = np.clip((140 - max(back)) / 130, 0, 1)
+    face = np.where(side < vertical, np.where(x < geom.width / 2, 0.19, 0.14),
+                    np.where(top < floor, 0.23, 0.27))
+    wash = (face * (0.58 + 0.42 * wall) * np.clip((1 - depth) * 8, 0, 1)) * dark_wall_gain
+    bounce_color = 216 + 0.55 * (back - back.mean())
+    region[:] = np.clip(
+        region * shade[..., None] + (255 - region) * glow[..., None] + bounce_color * wash[..., None],
+        0, 255,
+    )
+    return out
+
+
 def _shade_color(base_rgb: tuple[int, int, int], factor: float) -> np.ndarray:
     arr = np.array(base_rgb, dtype=np.float32) * factor
     return np.clip(arr, 0, 255)
@@ -408,6 +457,12 @@ FRAME_COLOR_ALIASES: dict[str, str] = {
     "wood": "wood",
     "warm_wood": "wood",
     "warm wood": "wood",
+    "teak": "wood",
+    "teak wood": "wood",
+    "natural_wood": "natural_wood",
+    "natural wood": "natural_wood",
+    "black_walnut": "black_walnut",
+    "black walnut": "black_walnut",
 }
 
 
@@ -432,6 +487,7 @@ def _render_template_core(
     uniform_box: bool,
     inner_box: bool,
     geom: NicheGeometry,
+    product_lighting: bool = False,
 ) -> GeneratedTemplate:
     niche_rgb = _render_niche_interior(
         geom,
@@ -456,6 +512,8 @@ def _render_template_core(
             glow_intensity=glow_intensity,
             uniform_box=uniform_box,
         )
+    if product_lighting and not uniform_box:
+        framed_rgb = _light_product_chamber(framed_rgb, target_geom)
     return GeneratedTemplate(image=Image.fromarray(framed_rgb, mode="RGB"), geometry=target_geom)
 
 
@@ -471,6 +529,7 @@ def generate_template(
     glow_intensity: float = 0.35,
     uniform_box: bool = False,
     inner_box: bool = False,
+    product_lighting: bool = False,
 ) -> GeneratedTemplate:
     """Generate and cache a procedural 3D space-frame template."""
     canonical_frame = normalize_frame_color(frame_color)
@@ -493,6 +552,7 @@ def generate_template(
         uniform_box=uniform_box,
         inner_box=inner_box,
         geom=geom,
+        product_lighting=product_lighting,
     )
 
 
@@ -654,10 +714,14 @@ def build_spaceframe_template_with_backdrop(
     uniform_box: bool = False,
     inner_box: bool = False,
     geometry_override: NicheGeometry | None = None,
+    spatial_display: bool = False,
+    product_lighting: bool = False,
 ) -> GeneratedTemplate:
     """Build a SpaceFrame 3D shadow-box template, optionally backed by a custom uploaded image."""
     canonical_frame = normalize_frame_color(frame_color)
     w, h = get_canvas_size(aspect_ratio, output_size)
+    if spatial_display:
+        geometry_override = _spatial_portrait_geometry(w, h)
     if custom_bg_image is None:
         if geometry_override is None:
             return generate_template(
@@ -671,6 +735,7 @@ def build_spaceframe_template_with_backdrop(
                 glow_intensity=glow_intensity,
                 uniform_box=uniform_box,
                 inner_box=inner_box,
+                product_lighting=product_lighting,
             )
         return _render_template_core(
             canonical_frame=canonical_frame,
@@ -684,6 +749,7 @@ def build_spaceframe_template_with_backdrop(
             uniform_box=uniform_box,
             inner_box=inner_box,
             geom=geometry_override,
+            product_lighting=product_lighting or spatial_display,
         )
 
     geom = geometry_override or _compute_geometry(w, h)
@@ -818,6 +884,8 @@ def build_spaceframe_template_with_backdrop(
             uniform_box=False,
             inner_ap_rgb=np.clip(ap_rgb, 0, 255).astype(np.uint8),
         )
+    if spatial_display or product_lighting:
+        framed_rgb = _light_product_chamber(framed_rgb, target_geom)
     return GeneratedTemplate(image=Image.fromarray(framed_rgb, mode="RGB"), geometry=target_geom)
 
 
